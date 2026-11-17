@@ -1,58 +1,81 @@
-// Configuration management for VanitySearch Pool Mode for btcpuzzle.info
+// Configuration for the lanhub pool client.
+//
+// Replaces pool.conf: the client now speaks the lanhub protocol, so the only
+// things it needs are the hub base URL + endpoint paths, the client identity
+// (npub / nsec) and the pinned hub public key.  All of them come from a TOML
+// file (config.toml by default):
+//
+//   [remote]
+//   uri = "http://192.168.18.69:42069"
+//   worker_name = "pc-1"
+//   capability = 1099511627776        # keys per claim (2^40)
+//
+//   [identity]
+//   nsec = "nsec1..."                 # client private key (or secret_key hex)
+//   hub_npub = "npub1..."             # hub public key (pin)
+//
+// Every endpoint path can be overridden as well; see config.example.toml.
 
 #ifndef POOL_CONFIG_H
 #define POOL_CONFIG_H
-#define POOL_VERSION "v1.0.1"
 
+#include <cstdint>
 #include <string>
+
+#define POOL_VERSION "v2.0.0-lanhub"
 
 class PoolConfig {
 public:
-    // API Configuration
-    std::string apiUrl = "https://api.btcpuzzle.info";
-    std::string userToken;
-    std::string workerName;
-    std::string gpuName;
-    int targetPuzzle = 71;
+	// [remote]
+	std::string remoteUri;
+	std::string workerName;
+	std::uint64_t capability;
+	int heartbeatSeconds;
+	int gpuIndex;
+	int targetPuzzle; // 0 = take the puzzle number from /api/status
+	std::string gpuName;
+	std::string configPath;
 
-    // GPU Settings
-    int gpuIndex = 0;
+	// Endpoint paths (relative to remoteUri).  Configurable per the iteration
+	// requirement; the defaults match lanhub's documented API.
+	std::string healthPath;
+	std::string statusPath;
+	std::string authPath;
+	std::string claimPath;
+	std::string heartbeatPath;
+	std::string donePath;
+	std::string powPath;
+	std::string winPath;
+	std::string releasePath;
 
-    // Security Settings
-    bool untrustedComputer = false;
-    std::string publicKeyString;
+	// [identity] -- raw values as written in the config; PoolClient normalizes
+	// them (hex or npub/nsec bech32) and refuses to start on a mismatch.
+	std::string secretInput;
+	std::string clientPubkeyInput;
+	std::string hubPubkeyInput;
+	std::string hubNpubSha256;
+	std::string identityFile;
+	bool hasIdentity;
 
-    // Telegram Notifications
-    bool telegramShare = false;
-    std::string telegramToken;
-    std::string telegramChatId;
+	// [btc]
+	bool checkCompressedPk;
+	bool checkUncompressedPk;
 
-    // API Share (custom webhook)
-    bool apiShare = false;
-    std::string apiShareUrl;
+	PoolConfig();
 
-	// Save key to btcPuzzle.info account 
-    // (RSA public key required - publicKeyString)
-	// Untrusted computer mode must be enabled (untrustedComputer=true)
-    // (!!!!!) The key is encrypted using the RSA Public Key provided by the user, and only the user can decrypt it using their own RSA Private Key.
-	bool saveKeyToBtcPuzzle = false;
+	static PoolConfig loadFromFile(const std::string& path, std::string& error);
+	bool validate(std::string& error) const;
 
-    // Other Settings
-    std::string customRange = "none";
-    std::string securityHash = "";
+	// remoteUri + endpoint template, with {id} / {chunk_id} substituted.
+	std::string urlFor(const std::string& pathTemplate, long long chunkId = 0) const;
 
-    // Application code hash
-    std::string appCodeHash = "";
-
-    // Methods
-    static PoolConfig loadFromFile(const std::string& filepath);
-    bool validate(std::string& error) const;
-    std::string getSelfHash();
-    std::string sha256(const std::string& input);
+	static std::string trim(const std::string& s);
+	static std::string sha256Hex(const std::string& input);
+	static bool parseUInt64(const std::string& text, std::uint64_t& out);
 
 private:
-    static std::string trim(const std::string& str);
-    static bool parseBool(const std::string& value);
+	static std::string stripComment(const std::string& line);
+	static std::string unquote(const std::string& value);
 };
 
 #endif // POOL_CONFIG_H

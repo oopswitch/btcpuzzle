@@ -1,950 +1,894 @@
-﻿// Pool API Client Implementation for btcpuzzle.info
-
 #include "PoolClient.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
 #include <iostream>
 #include <sstream>
-#include <iomanip>
-#include <ctime>
-#include <algorithm>
-#include <openssl/sha.h>
-#include <openssl/rsa.h>
-#include <openssl/pem.h>
-#include <openssl/err.h>
+
+#include "LanHubCrypto.h"
+#include "LanHubHttp.h"
 #include "Logger.h"
-#include <fstream>
-#include <vector>
-#include <mutex>
 
 std::mutex logMutex;
-std::mutex pingMutex;
 
 void logToFile(int gpuIndex, const std::string& msg) {
 	std::lock_guard<std::mutex> lock(logMutex);
 	std::ofstream f("poolclient.log", std::ios::app);
 	if (!f.is_open()) return;
-	auto now = std::time(nullptr);
+	std::time_t now = std::time(NULL);
 	char buf[32];
+#ifdef _WIN32
+	struct tm tmv;
+	localtime_s(&tmv, &now);
+	std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+#else
 	std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+#endif
 	f << "[" << buf << "][GPU" << gpuIndex << "] " << msg << "\n";
 }
 
-PoolClient::PoolClient(const PoolConfig& cfg)
-	: config(cfg), curl(nullptr), publicKey(nullptr),
-	rangesScanned(0), keysFound(0), shouldPing(false) {}
+namespace {
 
-PoolClient::~PoolClient() {
-
-	stopPing();
-
-	if (curl) {
-		curl_easy_cleanup(curl);
-	}
-	if (publicKey) {
-		RSA_free(publicKey);
-	}
-	curl_global_cleanup();
+std::string trimCopy(const std::string& s) {
+	std::size_t a = s.find_first_not_of(" \t\r\n");
+	if (a == std::string::npos) return std::string();
+	std::size_t b = s.find_last_not_of(" \t\r\n");
+	return s.substr(a, b - a + 1);
 }
 
-bool PoolClient::init() {
-	curl_global_init(CURL_GLOBAL_DEFAULT);
-	curl = curl_easy_init();
+std::string lowerCopy(const std::string& s) {
+	std::string out = s;
+	for (std::size_t i = 0; i < out.size(); ++i) {
+		if (out[i] >= 'A' && out[i] <= 'Z') out[i] = (char)(out[i] - 'A' + 'a');
+	}
+	return out;
+}
 
-	if (!curl) {
-		logMessage(DANGER, "Failed to initialize CURL");
-		logToFile(config.gpuIndex, "ERROR init(): Failed to initialize CURL");
+bool isHexString(const std::string& s, std::size_t exactBytes = 0) {
+	if (s.size() % 2 != 0) return false;
+	if (exactBytes != 0 && s.size() != exactBytes * 2) return false;
+	for (std::size_t i = 0; i < s.size(); ++i) {
+		char c = s[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+	}
+	return true;
+}
+
+std::string normalizeKeyHex(const std::string& in) {
+	std::string s = trimCopy(in);
+	if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s = s.substr(2);
+	s = lowerCopy(s);
+	if (s.size() < 64) s = std::string(64 - s.size(), '0') + s;
+	return s;
+}
+
+std::string detailText(const JsonValue& doc) {
+	if (!doc.isObject()) return std::string();
+	const JsonValue& d = doc["detail"];
+	if (d.isString()) return d.asString();
+	if (d.isArray()) {
+		std::string out;
+		for (std::size_t i = 0; i < d.size(); ++i) {
+			const JsonValue& item = d[i];
+			if (item.isObject()) {
+				std::string msg = item.stringOr("msg");
+				if (msg.empty() && item.has("detail")) msg = item["detail"].asString();
+				if (!msg.empty()) {
+					if (!out.empty()) out += "; ";
+					out += msg;
+				}
+			}
+		}
+		if (!out.empty()) return out;
+		return "request validation failed";
+	}
+	return std::string();
+}
+
+std::string detailOr(const JsonValue& doc, const std::string& fallback) {
+	std::string d = detailText(doc);
+	return d.empty() ? fallback : d;
+}
+
+std::string shortHex(const std::string& s) {
+	if (s.size() <= 16) return s;
+	return s.substr(0, 8) + "..." + s.substr(s.size() - 8);
+}
+
+bool fileExists(const std::string& path) {
+	FILE* f = std::fopen(path.c_str(), "rb");
+	if (!f) return false;
+	std::fclose(f);
+	return true;
+}
+
+bool readWholeFile(const std::string& path, std::string& out) {
+	std::ifstream in(path.c_str(), std::ios::binary);
+	if (!in.is_open()) return false;
+	std::ostringstream ss;
+	ss << in.rdbuf();
+	out = ss.str();
+	return true;
+}
+
+} // namespace
+
+PoolClient::PoolClient(const PoolConfig& cfg, Secp256K1* secp)
+	: cfg_(cfg), secp_(secp), crypto_(NULL), authMode_(false), expectedProofs_(0),
+	solved_(false), terminated_(false), leaseLost_(false), winReported_(false),
+	winLost_(false), heartbeatRunning_(false), heartbeatChunkId_(0),
+	heartbeatSeconds_(cfg.heartbeatSeconds) {
+	crypto_ = new LanHubCrypto(secp_);
+	if (heartbeatSeconds_ < 5) heartbeatSeconds_ = 30;
+	if (heartbeatSeconds_ > 600) heartbeatSeconds_ = 600;
+}
+
+PoolClient::~PoolClient() {
+	stopHeartbeat();
+	delete crypto_;
+	crypto_ = NULL;
+}
+
+bool PoolClient::init(std::string& error) {
+	if (secp_ == NULL) {
+		error = "secp256k1 context is null";
+		return false;
+	}
+	if (!normalizeIdentity(error)) return false;
+
+	if (authMode_ || !secretHex_.empty()) {
+		if (!authenticate(error)) return false;
+	}
+
+	LanHubStatus st;
+	if (!fetchStatus(st, error)) return false;
+
+	if (st.puzzleNumber > 0 && cfg_.targetPuzzle > 0 && st.puzzleNumber != cfg_.targetPuzzle) {
+		logMessage(WARNING, ("[lanhub] hub is serving puzzle " + std::to_string(st.puzzleNumber) +
+			", config says " + std::to_string(cfg_.targetPuzzle) + " (using the hub's value)").c_str());
+	}
+	if (cfg_.targetPuzzle <= 0) cfg_.targetPuzzle = (int)st.puzzleNumber;
+
+	if (st.target.empty()) {
+		error = "/api/status did not return a target address";
+		return false;
+	}
+	target_ = st.target;
+
+	if (!authMode_) {
+		logMessage(WARNING, "[lanhub] no client identity configured: running the anonymous nickname track.");
+		logMessage(WARNING, "[lanhub] pow tasks are only mounted for registered pubkeys; this run will use done().");
+	}
+	if (!st.powEnabled) {
+		logMessage(WARNING, "[lanhub] hub reports pow_enabled=false; falling back to done() after each window.");
+	}
+
+	std::cout << "========================================" << std::endl;
+	std::cout << "Client               => lanhub pool client " << POOL_VERSION << std::endl;
+	std::cout << "Hub                  => " << cfg_.remoteUri << std::endl;
+	std::cout << "Worker               => " << cfg_.workerName << std::endl;
+	std::cout << "Worker ID            => " << (authMode_ ? shortHex(wireId_) : wireId_) << std::endl;
+	if (authMode_) {
+		std::cout << "Client npub          => " << LanHubCrypto::npubEncode(clientPub_) << std::endl;
+		std::cout << "Hub npub             => " << LanHubCrypto::npubEncode(hubPub_) << std::endl;
+	}
+	std::cout << "Puzzle               => " << st.puzzleNumber << std::endl;
+	std::cout << "Target               => " << st.target << std::endl;
+	std::cout << "PoW                  => " << (st.powEnabled ? "enabled" : "disabled") << std::endl;
+	std::cout << "Capability           => " << cfg_.capability << " keys/claim" << std::endl;
+	std::cout << "========================================" << std::endl;
+	logToFile(cfg_.gpuIndex, "lanhub client init: hub=" + cfg_.remoteUri +
+		" worker=" + cfg_.workerName + " auth=" + (authMode_ ? "yes" : "no") +
+		" puzzle=" + std::to_string(st.puzzleNumber));
+	return true;
+}
+
+bool PoolClient::normalizeIdentity(std::string& error) {
+	// Start from a clean slate so a reconnect after the identity file was
+	// removed/changed cannot silently reuse stale keys or a stale wire id.
+	secretHex_.clear();
+	clientPub_.clear();
+	wireId_.clear();
+	expectedHubPub_.clear();
+	authMode_ = false;
+
+	if (!cfg_.hubNpubSha256.empty() && !isHexString(trimCopy(cfg_.hubNpubSha256), 32)) {
+		error = "[identity] hub_npub_sha256 must be 64 hex characters";
 		return false;
 	}
 
-	// Load public key if untrusted mode
-	if (config.untrustedComputer && !config.publicKeyString.empty()) {
-		if (!loadPublicKeyFromString()) {
+	std::string secretInput = cfg_.secretInput;
+	std::string pubInput = cfg_.clientPubkeyInput;
+
+	// lanhub convention: an identity.json next to the config means "auth track".
+	// Inline [identity] keys (nsec/npub) take precedence over the file.
+	if (secretInput.empty() && pubInput.empty() && !cfg_.identityFile.empty() &&
+		fileExists(cfg_.identityFile)) {
+		std::string text;
+		if (!readWholeFile(cfg_.identityFile, text)) {
+			error = "cannot read identity file: " + cfg_.identityFile;
+			return false;
+		}
+		JsonValue identity;
+		std::string jsonError;
+		if (!JsonValue::parse(text, identity, jsonError)) {
+			error = "identity file is not valid JSON (" + cfg_.identityFile + "): " + jsonError;
+			return false;
+		}
+		secretInput = identity.stringOr("secret_key");
+		if (secretInput.empty()) secretInput = identity.stringOr("nsec");
+		pubInput = identity.stringOr("pubkey");
+		if (pubInput.empty()) pubInput = identity.stringOr("npub");
+		if (secretInput.empty()) {
+			error = "identity file exists but has no secret_key/nsec: " + cfg_.identityFile;
+			return false;
+		}
+		logToFile(cfg_.gpuIndex, "identity loaded from " + cfg_.identityFile);
+	}
+
+	if (!cfg_.hubPubkeyInput.empty()) {
+		if (!LanHubCrypto::normalizePubkey(cfg_.hubPubkeyInput, expectedHubPub_, error)) {
+			error = "invalid hub public key: " + error;
 			return false;
 		}
 	}
 
-	logMessage(INFO, "The btcpuzzle.info client has been initialized.");
-	std::cout << "========================================" << std::endl;
-	std::cout << "Client               => Btcpuzzle.info Client " << POOL_VERSION << std::endl;
-	std::cout << "Worker               => " << config.workerName << std::endl;
-	std::cout << "Puzzle               => Puzzle " << config.targetPuzzle << std::endl;
-	std::cout << "Security Hash        => " << config.securityHash << std::endl;
-	std::cout << "GPU                  => " << config.gpuName << std::endl;
-	std::cout << "Custom Range         => " << config.customRange << std::endl;
-	std::cout << "========================================" << std::endl;
-	if (config.untrustedComputer) {
-		logMessage(SUCCESS, "Untrusted Computer   => Activated");
-
-		std::string encryptedTest = encryptData("Hello from Btcpuzzle.info! Good luck on puzzles!");
-		logMessage(SUCCESS, ("Example Encryption   => " + encryptedTest).c_str());
-	}
-	else {
-		logMessage(WARNING, "Untrusted Computer   => Disabled");
-	}
-	if (config.apiShare) {
-		logMessage(SUCCESS, ("API Share            => Activated: " + config.apiShareUrl).c_str());
-	}
-	else {
-		logMessage(WARNING, "API Share            => Disabled");
-	}
-	if (config.telegramShare) {
-		logMessage(SUCCESS, ("Telegram Share       => Activated: " + config.telegramChatId).c_str());
-	}
-	else {
-		logMessage(WARNING, "Telegram Share       => Disabled");
-	}
-	if (config.saveKeyToBtcPuzzle) {
-		logMessage(INFO, "Save Key To Account  => Enabled");
-	}
-	else {
-		logMessage(WARNING, "Save Key To Account  => Disabled");
-	}
-	std::cout << "========================================" << std::endl;
-
-	// Pool client init
-	logToFile(config.gpuIndex, "Btcpuzzle.info client init() " + config.workerName);
-
-	return true;
-}
-
-bool PoolClient::loadPublicKeyFromString() {
-	if (config.publicKeyString.empty()) {
-		logMessage(DANGER, "No public key provided");
-		logToFile(config.gpuIndex, "ERROR loadPublicKeyFromString(): No public key provided");
-		return false;
-	}
-
-	// Create BIO from string
-	BIO* bio = BIO_new_mem_buf(config.publicKeyString.c_str(), -1);
-	if (!bio) {
-		std::cerr << "Failed to create BIO from public key\n";
-		logToFile(config.gpuIndex, "ERROR loadPublicKeyFromString(): Failed to create BIO from public key");
-		return false;
-	}
-
-	// Read RSA public key
-	publicKey = PEM_read_bio_RSA_PUBKEY(bio, NULL, NULL, NULL);
-	BIO_free(bio);
-
-	if (!publicKey) {
-		logMessage(DANGER, "Failed to parse public key");
-		logMessage(DANGER, "Untrusted mode requires valid public key.");
-		logMessage(DANGER, "Make sure it starts with: -----BEGIN PUBLIC KEY-----");
-		logToFile(config.gpuIndex, "ERROR loadPublicKeyFromString(): Failed to parse public key (PEM_read_bio_RSA_PUBKEY returned null)");
-		std::cerr << "\n" + config.publicKeyString + "\n\n";
-		return false;
-	}
-
-	logMessage(SUCCESS, "[OK] Public key loaded for encryption");
-	return true;
-}
-
-// Base64 encode function
-std::string PoolClient::base64Encode(const unsigned char* data, size_t len) {
-	BIO* bio, * b64;
-	BUF_MEM* bufferPtr;
-
-	b64 = BIO_new(BIO_f_base64());
-	bio = BIO_new(BIO_s_mem());
-	bio = BIO_push(b64, bio);
-
-	BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL);
-	BIO_write(bio, data, len);
-	BIO_flush(bio);
-	BIO_get_mem_ptr(bio, &bufferPtr);
-
-	std::string result(bufferPtr->data, bufferPtr->length);
-	BIO_free_all(bio);
-
-	return result;
-}
-
-// Encrypt data with public key
-std::string PoolClient::encryptData(const std::string& data) {
-	if (!publicKey) {
-		// No encryption if no public key
-		return data;
-	}
-
-	int rsaLen = RSA_size(publicKey);
-	std::vector<unsigned char> encrypted(rsaLen);
-
-	// Encrypt with RSA public key
-	int result = RSA_public_encrypt(
-		data.length(),
-		(unsigned char*)data.c_str(),
-		encrypted.data(),
-		publicKey,
-		RSA_PKCS1_OAEP_PADDING
-	);
-
-	if (result == -1) {
-		std::cerr << "Encryption failed\n";
-		logToFile(config.gpuIndex, "ERROR encryptData(): RSA_public_encrypt failed (result == -1)");
-		return "";
-	}
-
-	// Convert to base64
-	return base64Encode(encrypted.data(), result);
-}
-
-std::string PoolClient::httpGet(const std::string& url,
-	const std::map<std::string, std::string>& headers) {
-	CURL* curl = curl_easy_init();
-	std::string response;
-
-	if (curl) {
-		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-
-		// Header ekle
-		struct curl_slist* chunk = NULL;
-		for (const auto& h : headers) {
-			std::string line = h.first + ": " + h.second;
-			chunk = curl_slist_append(chunk, line.c_str());
+	if (secretInput.empty()) {
+		if (!pubInput.empty()) {
+			error = "[identity] a client public key is configured but the private key is missing "
+				"(set nsec / secret_key); without it auth and pow are impossible";
+			return false;
 		}
-		if (chunk) {
-			curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-		}
-
-		CURLcode res = curl_easy_perform(curl);
-
-		if (chunk) curl_slist_free_all(chunk);
-		curl_easy_cleanup(curl);
-
-		if (res != CURLE_OK) {
-			printf("CURL error: %s\n", curl_easy_strerror(res));
-			logToFile(config.gpuIndex, std::string("ERROR httpGet(") + url + "): " + curl_easy_strerror(res));
-			return "";
-		}
-	}
-
-	return response;
-}
-
-std::string PoolClient::httpPost(const std::string& url,
-	const std::string& data,
-	const std::map<std::string, std::string>& headers) {
-	std::string response;
-	if (!curl) return response;
-
-	curl_easy_reset(curl);
-
-	struct curl_slist* chunk = NULL;
-
-	// Header ekle
-	for (const auto& h : headers) {
-		std::string line = h.first + ": " + h.second;
-		chunk = curl_slist_append(chunk, line.c_str());
-	}
-
-	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-	curl_easy_setopt(curl, CURLOPT_POST, 1L);
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data.c_str());
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-
-	CURLcode res = curl_easy_perform(curl);
-
-	if (chunk) curl_slist_free_all(chunk);
-
-	if (res != CURLE_OK) {
-		printf("CURL error: %s\n", curl_easy_strerror(res));
-		logToFile(config.gpuIndex, std::string("ERROR httpPost(") + url + "): " + curl_easy_strerror(res));
-		return "";
-	}
-
-	return response;
-}
-
-std::string PoolClient::httpPut(const std::string& url,
-	const std::string& data,
-	const std::map<std::string, std::string>& headers,
-	long& httpCode) {
-
-	std::string response;
-	if (!curl) return response;
-
-	struct curl_slist* chunk = NULL;
-
-	// Header ekle
-	for (const auto& h : headers) {
-		std::string line = h.first + ": " + h.second;
-		chunk = curl_slist_append(chunk, line.c_str());
-	}
-
-	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	// PUT ayarı
-	curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data.c_str());
-
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-
-	CURLcode res = curl_easy_perform(curl);
-
-	if (chunk) curl_slist_free_all(chunk);
-
-	if (res != CURLE_OK) {
-		httpCode = 0;
-		printf("CURL error: %s\n", curl_easy_strerror(res));
-		logToFile(config.gpuIndex, std::string("ERROR httpPut(") + url + "): " + curl_easy_strerror(res));
-		return "";
-	}
-
-	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-	return response;
-}
-
-std::string PoolClient::extractJsonValue(const std::string& json, const std::string& key) {
-	std::string searchKey = "\"" + key + "\":";
-	size_t pos = json.find(searchKey);
-	if (pos == std::string::npos) return "";
-
-	pos += searchKey.length();
-	while (pos < json.length() && isspace(json[pos])) pos++;
-
-	if (json[pos] == '"') {
-		pos++;
-		size_t endPos = json.find('"', pos);
-		if (endPos == std::string::npos) return "";
-		return json.substr(pos, endPos - pos);
-	}
-	else {
-		size_t endPos = pos;
-		while (endPos < json.length() &&
-			(isalnum(json[endPos]) || json[endPos] == '.' || json[endPos] == '-')) {
-			endPos++;
-		}
-		return json.substr(pos, endPos - pos);
-	}
-}
-
-std::vector<std::string> PoolClient::extractJsonArray(const std::string& json, const std::string& key) {
-	std::vector<std::string> result;
-	std::string searchKey = "\"" + key + "\":";
-
-	size_t pos = json.find(searchKey);
-	if (pos == std::string::npos) return result;
-
-	size_t arrayStart = json.find('[', pos);
-	size_t arrayEnd = json.find(']', arrayStart);
-
-	if (arrayStart == std::string::npos || arrayEnd == std::string::npos) return result;
-
-	std::string arrayContent = json.substr(arrayStart + 1, arrayEnd - arrayStart - 1);
-
-	std::stringstream ss(arrayContent);
-	std::string item;
-	while (std::getline(ss, item, ',')) {
-		size_t start = item.find('"');
-		size_t end = item.rfind('"');
-		if (start != std::string::npos && end != std::string::npos && start < end) {
-			result.push_back(item.substr(start + 1, end - start - 1));
-		}
-	}
-
-	return result;
-}
-
-std::string PoolClient::calculateProofHash(const std::vector<std::string>& keys) {
-	// Concatenate all keys
-	std::string concatenated;
-	for (const auto& key : keys) {
-		concatenated += key;
-	}
-
-	// Calculate SHA256
-	unsigned char hash[SHA256_DIGEST_LENGTH];
-	SHA256_CTX sha256;
-	SHA256_Init(&sha256);
-	SHA256_Update(&sha256, concatenated.c_str(), concatenated.length());
-	SHA256_Final(hash, &sha256);
-
-	// Convert to hex string
-	std::stringstream ss;
-	for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-		ss << std::hex << std::setw(2) << std::setfill('0') << (int)hash[i];
-	}
-
-	return ss.str();
-}
-
-RangeData PoolClient::getRange(int gpuIndex) {
-	RangeData result;
-	result.success = false;
-
-	// Build API URL
-	std::stringstream urlStream;
-	urlStream << "https://api.btcpuzzle.info"
-		<< "/puzzle/" << config.targetPuzzle
-		<< "/range";
-
-	std::map<std::string, std::string> headers;
-	headers["UserToken"] = config.userToken;
-	headers["SecurityHash"] = config.securityHash;
-	headers["WorkerName"] = config.workerName;
-	headers["CustomRange"] = config.customRange;
-	headers["GPUName"] = config.gpuName;
-
-	std::string response = httpGet(urlStream.str(), headers);
-
-	if (response.empty()) {
-		result.error = "No response from API";
-		logToFile(config.gpuIndex, "ERROR getRange(): No response from API | URL: " + urlStream.str());
-		return result;
-	}
-
-	// Parse JSON
-	result.hex = extractJsonValue(response, "hex");
-	result.targetAddress = extractJsonValue(response, "targetAddress");
-	result.rangeStart = extractJsonValue(response, "workloadStart");
-	result.rangeEnd = extractJsonValue(response, "workloadEnd");
-	result.proofOfWorkAddresses = extractJsonArray(response, "proofOfWorkAddresses");
-
-	result.success = !result.hex.empty() && !result.targetAddress.empty();
-
-	if (!result.success) {
-		result.error = extractJsonValue(response, "error");
-		if (result.error.empty()) {
-			result.error = "Invalid API response";
-		}
-		logToFile(config.gpuIndex, "ERROR getRange(): " + result.error + " | Response: " + response);
-	}
-
-	return result;
-}
-
-bool PoolClient::submitRange(const std::string& hex, const std::vector<std::string>& proofKeys) {
-
-	std::string proofHash = calculateProofHash(proofKeys);
-
-	std::string url = "https://api.btcpuzzle.info/puzzle/" + std::to_string(config.targetPuzzle) + "/range";
-
-	std::map<std::string, std::string> headers;
-
-	headers["HEX"] = hex;
-	headers["WorkerName"] = config.workerName;
-	headers["GPUName"] = config.gpuName;
-	headers["HashedProofKey"] = proofHash;
-	headers["UserToken"] = config.userToken;
-	headers["GPUCount"] = "1";
-
-	long httpCode = 0;
-	std::string response = httpPut(url, "", headers, httpCode);
-
-	// Masked hex on untrusted computers for privacy in logs
-	std::string maskedHex = hex;
-	if (maskedHex.length() >= 2 && config.untrustedComputer) {
-		maskedHex[1] = '*';
-		maskedHex[maskedHex.length() - 1] = '*';
-	}
-
-	if (response.empty()) {
-		logToFile(config.gpuIndex, "ERROR submitRange(hex=" + maskedHex + "): Empty response from API");
-		return false;
-	}
-
-	if (httpCode != 200) {
-		logToFile(config.gpuIndex, "ERROR submitRange(hex=" + maskedHex + "): HTTP " + std::to_string(httpCode) + " | Response: " + response);
-	}
-
-	if (httpCode == 200) {
-		rangesScanned++;
-	}
-
-	return true;
-}
-
-bool PoolClient::submitKey(const std::string& encryptedKey) {
-
-	std::string url = "https://api.btcpuzzle.info/puzzle/" + std::to_string(config.targetPuzzle) + "/save-private-key";
-
-	std::map<std::string, std::string> headers;
-
-	headers["Content-Type"] = "application/json";
-	headers["Accept"] = "application/json";
-	headers["UserToken"] = config.userToken;
-
-	std::string body = "{\"name\":\"" + config.workerName + "\",\"encryptedKey\":\"" + encryptedKey + "\"}";
-
-	std::string response = httpPost(url, body, headers);
-
-	if (response.empty()) {
-		logToFile(config.gpuIndex, "ERROR submitKey(encryptedKey=" + encryptedKey + "): Empty response from API");
-		return false;
-	}
-
-	return true;
-}
-
-// Also update onKeyFound to save encrypted key to file
-void PoolClient::onKeyFound(const std::string& address, const std::string& privateKey) {
-	FoundKey fk;
-	fk.address = address;
-	fk.privateKey = privateKey;
-	fk.isProof = false;
-	fk.isReward = false;
-	fk.isTarget = false;
-
-	foundKeys[address] = fk;
-	keysFound++;
-
-	std::cout << "[+] Key found: " << address << std::endl;
-
-	// If this is the target address, also save to file
-	// (Check this in the callback in main.cpp instead)
-}
-
-bool PoolClient::hasAllProofKeys(const RangeData& range) {
-	int found = 0;
-	for (const auto& addr : range.proofOfWorkAddresses) {
-		if (foundKeys.find(addr) != foundKeys.end()) {
-			found++;
-		}
-	}
-	return found == (int)range.proofOfWorkAddresses.size();
-}
-
-std::vector<std::string> PoolClient::getProofKeys(const RangeData& range) {
-	std::vector<std::string> proofKeys;
-	for (const auto& addr : range.proofOfWorkAddresses) {
-		if (foundKeys.find(addr) != foundKeys.end()) {
-			proofKeys.push_back(foundKeys[addr].privateKey);
-		}
-	}
-	return proofKeys;
-}
-
-bool PoolClient::notifyWorkerStarted() {
-
-	std::string hash = config.securityHash;
-	std::string shortedHash = hash.substr(0, 4) + "..." + hash.substr(hash.size() - 4);
-
-	if (config.telegramShare) {
-		std::string msg = config.workerName + " started job! (" + shortedHash + ")";
-		bool ok = sendTelegram(msg);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyWorkerStarted(): Telegram send failed for worker " + config.workerName);
-		return ok;
-	}
-
-	if (config.apiShare) {
-		std::map<std::string, std::string> data;
-		bool ok = sendApiShare("workerStarted", data);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyWorkerStarted(): API share send failed for worker " + config.workerName);
-		return ok;
-	}
-	return true;
-}
-
-bool PoolClient::notifyWorkerStopped() {
-
-	std::string hash = config.securityHash;
-	std::string shortedHash = hash.substr(0, 4) + "..." + hash.substr(hash.size() - 4);
-
-	if (config.telegramShare) {
-		std::string msg = config.workerName + " went offline! (" + shortedHash + ")";
-		bool ok = sendTelegram(msg);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyWorkerStopped(): Telegram send failed for worker " + config.workerName);
-		return ok;
-	}
-	if (config.apiShare) {
-		std::map<std::string, std::string> data;
-		bool ok = sendApiShare("workerExited", data);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyWorkerStopped(): API share send failed for worker " + config.workerName);
-		return ok;
-	}
-	return true;
-}
-
-bool PoolClient::notifyRangeScanned(const std::string& hex) {
-	std::string hash = config.securityHash;
-	std::string shortedHash = hash.substr(0, 4) + "..." + hash.substr(hash.size() - 4);
-
-	std::string maskedHex = hex;
-	if (maskedHex.length() >= 2 && config.untrustedComputer) {
-		maskedHex[1] = '*';
-		maskedHex[maskedHex.length() - 1] = '*';
-	}
-
-	if (config.telegramShare) {
-		std::string msg = u8"✅ " + hex + " scanned by " + config.workerName + " (" + shortedHash + ")";
-		bool ok = sendTelegram(msg);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyRangeScanned(hex=" + maskedHex + "): Telegram send failed");
-		return ok;
-	}
-
-	if (config.apiShare) {
-		std::map<std::string, std::string> data;
-		data["HEX"] = hex;
-		bool ok = sendApiShare("rangeScanned", data);
-		if (!ok) logToFile(config.gpuIndex, "ERROR notifyRangeScanned(hex=" + maskedHex + "): API share send failed");
-		return ok;
-	}
-
-	return true;
-}
-
-bool PoolClient::notifyTargetFound(const std::string& address, const std::string& key) {
-	logMessage(SUCCESS, "\n========================================");
-	logMessage(SUCCESS, u8"🎯 TARGET KEY FOUND!");
-	logMessage(SUCCESS, "========================================");
-	logMessage(SUCCESS, ("Address: " + address).c_str());
-
-	std::string keyToSend = key;
-	bool isEncrypted = false;
-
-	// Encrypt if untrusted mode
-	if (config.untrustedComputer && publicKey) {
-		std::string encryptedKey = encryptData(key);
-
-		if (!encryptedKey.empty()) {
-			keyToSend = encryptedKey;
-			isEncrypted = true;
-			std::cout << "Private Key: ENCRYPTED" << std::endl;
-			std::cout << "Private Key: " << keyToSend << std::endl;
-		}
-		else {
-			std::cerr << "[ERROR] Encryption failed!" << std::endl;
-			logToFile(config.gpuIndex, "ERROR notifyTargetFound(address=" + address + "): Encryption failed, sending plaintext");
-			std::cout << "Private Key: " << keyToSend << std::endl;
-		}
-	}
-	else {
-		std::cout << "Private Key: " << keyToSend << std::endl;
-	}
-
-	std::cout << "========================================\n";
-
-	// CRITICAL: Retry until successful
-	bool telegramSuccess = false;
-	bool apiShareSuccess = false;
-
-	// Send to Telegram with retry
-	if (config.telegramShare) {
-		std::string message = u8"🎯 TARGET KEY FOUND!\n\n";
-		message += "Puzzle: " + std::to_string(config.targetPuzzle) + "\n";
-		message += "Worker: " + config.workerName + "\n\n";
-		message += "Address:\n" + address + "\n\n";
-
-		if (isEncrypted) {
-			message += "Encrypted Private Key:\n" + keyToSend;
-		}
-		else {
-			message += "Private Key:\n" + keyToSend;
-		}
-
-		logMessage(INFO, "Sending to Telegram...");
-
-		int attempt = 0;
-		while (!telegramSuccess) {
-			attempt++;
-			logMessage(INFO, ("Telegram attempt #" + std::to_string(attempt)).c_str());
-
-			telegramSuccess = sendTelegram(message);
-
-			if (telegramSuccess) {
-				logMessage(SUCCESS, "Telegram notification sent!");
-				break;
-			}
-			else {
-				logToFile(config.gpuIndex, "ERROR notifyTargetFound(): Telegram attempt #" + std::to_string(attempt) + " failed for address " + address);
-				logMessage(DANGER, "Telegram failed, retrying in 5 seconds...");
-				std::this_thread::sleep_for(std::chrono::seconds(5));
-			}
-		}
-	}
-
-	// Send to API share with retry
-	if (config.apiShare) {
-		std::map<std::string, std::string> data;
-		data["HEX"] = currentRangeHex;
-		data["PrivateKey"] = keyToSend;
-		data["Address"] = address;
-		data["Encrypted"] = isEncrypted ? "true" : "false";
-
-		logMessage(INFO, "Sending to API share...");
-
-		int attempt = 0;
-		while (!apiShareSuccess) {
-			attempt++;
-			logMessage(INFO, ("API share attempt #" + std::to_string(attempt)).c_str());
-
-			apiShareSuccess = sendApiShare("keyFound", data);
-
-			if (apiShareSuccess) {
-				logMessage(SUCCESS, "API share notification sent!");
-				break;
-			}
-			else {
-				logToFile(config.gpuIndex, "ERROR notifyTargetFound(): API share attempt #" + std::to_string(attempt) + " failed for address " + address);
-				logMessage(DANGER, "API share failed, retrying in 5 seconds...");
-				std::this_thread::sleep_for(std::chrono::seconds(5));
-			}
-		}
-	}
-
-	// Save key to btcPuzzle.info account 
-	// RSA public key required - (public_key=)
-	// Untrusted computer mode must be enabled (untrusted_computer=true)
-	// (!!!!!) The key is encrypted using the RSA Public Key provided by the user, and only the user can decrypt it using their own RSA Private Key.
-	/*
-		The "private key" found for the puzzle is encrypted using RSA before being sent and stored. The user can view this encrypted key in the btcpuzzle.info panel. Later, only the user can decrypt this content using their own "RSA Private Key." Remember: No one—including the btcpuzzle.info administrators—can access or decrypt this key.
-	*/
-	if (config.saveKeyToBtcPuzzle && config.untrustedComputer && isEncrypted) {
-		submitKey(keyToSend);
-	}
-
-	return (telegramSuccess || apiShareSuccess ||
-		(!config.telegramShare && !config.apiShare));
-}
-
-std::string PoolClient::trim(const std::string& str) {
-	size_t start = str.find_first_not_of(" \t\r\n");
-	if (start == std::string::npos) return "";
-	size_t end = str.find_last_not_of(" \t\r\n");
-	return str.substr(start, end - start + 1);
-}
-
-bool PoolClient::sendTelegram(const std::string& message) {
-	if (!config.telegramShare) return false;
-
-	std::string escaped = message;
-	auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
-		size_t pos = 0;
-		while ((pos = s.find(from, pos)) != std::string::npos) {
-			s.replace(pos, from.size(), to);
-			pos += to.size();
-		}
-		};
-	replaceAll(escaped, "\\", "\\\\");
-	replaceAll(escaped, "\"", "\\\"");
-	replaceAll(escaped, "\n", "\\n");
-	replaceAll(escaped, "\r", "\\r");
-
-	std::stringstream url;
-	url << "https://api.telegram.org/bot" << config.telegramToken << "/sendMessage";
-
-	std::stringstream json;
-	json << "{\"chat_id\":\"" << config.telegramChatId << "\",\"text\":\"" << escaped << "\"}";
-
-	std::map<std::string, std::string> headers;
-	headers["Content-Type"] = "application/json";
-
-	std::string response = httpPost(url.str(), json.str(), headers);
-
-	if (response.empty()) {
-		logToFile(config.gpuIndex, "ERROR sendTelegram(): Empty response from Telegram API (chat_id=" + config.telegramChatId + ")");
-	}
-
-	return !response.empty();
-}
-
-bool PoolClient::sendApiShare(const std::string& status, const std::map<std::string, std::string>& data) {
-
-	if (!config.apiShare || config.apiShareUrl.empty()) {
-		return false;
-	}
-
-	if (!curl) {
-		std::cerr << "[ERROR] CURL not initialized\n";
-		logToFile(config.gpuIndex, "ERROR sendApiShare(status=" + status + "): CURL not initialized");
-		return false;
-	}
-
-	// Create header list
-	struct curl_slist* headers = NULL;
-
-	// Add Status header
-	headers = curl_slist_append(headers, ("Status: " + status).c_str());
-
-	// Add data from map as headers
-	for (const auto& kv : data) {
-		std::string header = kv.first + ": " + kv.second;
-		headers = curl_slist_append(headers, header.c_str());
-	}
-
-	// Add config headers
-	headers = curl_slist_append(headers, ("Targetpuzzle: " + std::to_string(config.targetPuzzle)).c_str());
-	headers = curl_slist_append(headers, ("Workername: " + config.workerName).c_str());
-	headers = curl_slist_append(headers, ("Customrange: " + config.customRange).c_str());
-	headers = curl_slist_append(headers, ("Securityhash: " + config.securityHash).c_str());
-
-	// Setup CURL
-	std::string response;
-	curl_easy_setopt(curl, CURLOPT_URL, config.apiShareUrl.c_str());
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-	curl_easy_setopt(curl, CURLOPT_POST, 1L);
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");  // Empty body, data in headers
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
-
-	// Perform request
-	CURLcode res = curl_easy_perform(curl);
-	curl_slist_free_all(headers);
-
-	if (res != CURLE_OK) {
-		std::cerr << "[ERROR] API share request failed: " << curl_easy_strerror(res) << std::endl;
-		std::cerr << "URL: " << config.apiShareUrl << std::endl;
-		logToFile(config.gpuIndex, std::string("ERROR sendApiShare(status=") + status + "): CURL error: " + curl_easy_strerror(res) + " | URL: " + config.apiShareUrl);
-		return false;
-	}
-
-	// Check response
-	std::string trimmedResponse = trim(response);
-	std::transform(trimmedResponse.begin(), trimmedResponse.end(), trimmedResponse.begin(), ::tolower);
-
-	bool isSuccess = (trimmedResponse == "true" || trimmedResponse == "1");
-
-	if (!isSuccess) {
-		std::cerr << "[ERROR] API share failed." << std::endl;
-		std::cerr << "URL: " << config.apiShareUrl << std::endl;
-		std::cerr << "Puzzle: " << config.targetPuzzle << std::endl;
-		std::cerr << "Worker: " << config.workerName << std::endl;
-		logToFile(config.gpuIndex, "ERROR sendApiShare(status=" + status + "): Server returned: '" + trimmedResponse + "' | URL: " + config.apiShareUrl + " | Worker: " + config.workerName);
-	}
-
-	return isSuccess;
-}
-
-bool PoolClient::sendPing(const std::string& hex) {
-	if (hex.empty()) return false;
-
-	// Build URL: /pool/{puzzle}/range/ping
-	std::stringstream urlStream;
-	urlStream << config.apiUrl << "/puzzle/"
-		<< config.targetPuzzle << "/range/ping";
-
-	// Mask hex for logging if untrusted
-	std::string maskedHex = hex;
-	if (maskedHex.length() >= 2 && config.untrustedComputer) {
-		maskedHex[1] = '*';
-		maskedHex[maskedHex.length() - 1] = '*';
-	}
-
-	// Create CURL handle (thread-safe)
-	CURL* pingCurl = curl_easy_init();
-	if (!pingCurl) {
-		logToFile(config.gpuIndex, "ERROR sendPing(hex=" + maskedHex + "): Failed to init CURL handle");
-		return false;
-	}
-
-	// Setup headers
-	struct curl_slist* headers = NULL;
-	headers = curl_slist_append(headers, ("hex: " + hex).c_str());
-	headers = curl_slist_append(headers, ("userToken: " + config.userToken).c_str());
-	headers = curl_slist_append(headers, ("workerName: " + config.workerName).c_str());
-	headers = curl_slist_append(headers, ("gpuName: " + config.gpuName).c_str());
-
-	// Setup CURL for PATCH request
-	std::string response;
-	curl_easy_setopt(pingCurl, CURLOPT_URL, urlStream.str().c_str());
-	curl_easy_setopt(pingCurl, CURLOPT_CUSTOMREQUEST, "PATCH");
-	curl_easy_setopt(pingCurl, CURLOPT_HTTPHEADER, headers);
-	curl_easy_setopt(pingCurl, CURLOPT_WRITEFUNCTION, WriteCallback);
-	curl_easy_setopt(pingCurl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(pingCurl, CURLOPT_TIMEOUT, 10L);
-
-	// Perform request
-	CURLcode res = curl_easy_perform(pingCurl);
-
-	// Get HTTP status code
-	long httpCode = 0;
-	curl_easy_getinfo(pingCurl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-	// Cleanup
-	curl_slist_free_all(headers);
-	curl_easy_cleanup(pingCurl);
-
-	// Check result
-	if (res == CURLE_OK && httpCode == 200) {
+		authMode_ = false;
+		wireId_ = cfg_.workerName;
+		if (wireId_.size() > 64) wireId_ = wireId_.substr(0, 64);
+		if (wireId_.empty()) wireId_ = "worker";
 		return true;
 	}
-	else {
-		logToFile(config.gpuIndex, std::string("ERROR sendPing(hex=") + maskedHex + "): " +
-			(res != CURLE_OK ? curl_easy_strerror(res) : "HTTP " + std::to_string(httpCode)));
+
+	if (!LanHubCrypto::decodeSecret(secretInput, secretHex_, error)) {
+		error = "invalid client private key: " + error;
 		return false;
 	}
+
+	std::string derived = LanHubCrypto::pubkeyFromSecret(secp_, secretHex_);
+	if (derived.empty()) {
+		error = "client private key is not a valid secp256k1 scalar";
+		return false;
+	}
+
+	if (!pubInput.empty()) {
+		std::string configured;
+		if (!LanHubCrypto::normalizePubkey(pubInput, configured, error)) {
+			error = "invalid client public key: " + error;
+			return false;
+		}
+		if (configured != derived) {
+			error = "identity is inconsistent: the configured npub/pubkey does not match the key derived from nsec";
+			return false;
+		}
+	}
+
+	clientPub_ = derived;
+	wireId_ = clientPub_;
+	return true;
 }
 
-void PoolClient::pingLoop() {
-	logToFile(config.gpuIndex, "PING pingLoop(): Started | worker=" + config.workerName);
+bool PoolClient::authenticate(std::string& error) {
+	if (secretHex_.empty() || clientPub_.empty()) {
+		error = "cannot authenticate without an identity key";
+		return false;
+	}
 
-	while (shouldPing) {
-		for (int i = 0; i < 120; i++) {
-			if (!shouldPing) break;
-			std::this_thread::sleep_for(std::chrono::seconds(1));
+	// /api/auth is the one plaintext POST.  Make sure a retry after a previous
+	// successful auth (e.g. status fetch failed) does not wrap it in the v2
+	// envelope.
+	authMode_ = false;
+	pairKey_.clear();
+
+	std::string name = cfg_.workerName;
+	if (name.size() > 128) name = name.substr(0, 128);
+
+	std::ostringstream body;
+	body << "{\"pubkey\":" << jsonQuote(clientPub_)
+		<< ",\"name\":" << jsonQuote(name)
+		<< ",\"capability\":" << (unsigned long long)cfg_.capability
+		<< ",\"version\":1}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.authPath, body.str(), 0, httpStatus, doc, error)) return false;
+	if (httpStatus != 200) {
+		error = "auth rejected (HTTP " + std::to_string(httpStatus) + "): " + detailOr(doc, "no detail");
+		return false;
+	}
+
+	const JsonValue& env = doc["auth"];
+	if (!env.isObject()) {
+		error = "/api/auth response has no auth envelope";
+		return false;
+	}
+	if (env.intOr("v", 0) != 1) {
+		error = "unsupported auth envelope version";
+		return false;
+	}
+
+	std::string plaintext;
+	if (!crypto_->decryptAuth(secretHex_, clientPub_,
+		env.stringOr("ephemeral_pubkey"), env.stringOr("nonce"),
+		env.stringOr("ciphertext"), plaintext, error)) {
+		error = "cannot decrypt the auth envelope: " + error;
+		return false;
+	}
+
+	JsonValue payload;
+	std::string jsonError;
+	if (!JsonValue::parse(plaintext, payload, jsonError)) {
+		error = "auth envelope payload is not valid JSON: " + jsonError;
+		return false;
+	}
+
+	std::string hubPub;
+	if (!LanHubCrypto::normalizePubkey(payload.stringOr("hub_pubkey"), hubPub, error)) {
+		error = "auth envelope has no valid hub_pubkey: " + error;
+		return false;
+	}
+
+	if (!expectedHubPub_.empty() && expectedHubPub_ != hubPub) {
+		error = "hub identity mismatch: the hub proved key " + shortHex(hubPub) +
+			" but config pins " + shortHex(expectedHubPub_);
+		return false;
+	}
+
+	if (!cfg_.hubNpubSha256.empty()) {
+		std::string npub = LanHubCrypto::npubEncode(hubPub);
+		std::string digest = LanHubCrypto::sha256Hex(npub);
+		if (digest != lowerCopy(trimCopy(cfg_.hubNpubSha256))) {
+			error = "hub identity mismatch: npub_sha256 does not match the configured pin";
+			return false;
 		}
+	}
 
-		std::string hexSnapshot;
-		{
-			std::lock_guard<std::mutex> lock(pingMutex);
-			hexSnapshot = currentRangeHex;
+	hubPub_ = hubPub;
+	if (!LanHubCrypto::staticKey(secp_, secretHex_, hubPub_, pairKey_, error)) {
+		error = "cannot derive the v2 static channel key: " + error;
+		return false;
+	}
+
+	authMode_ = true;
+	wireId_ = clientPub_;
+	if (expectedHubPub_.empty()) {
+		logMessage(WARNING, "[lanhub] no hub_npub/hub_pubkey pin in config: trusting the key "
+			"learned from auth (TOFU); add it to config.toml to pin the hub.");
+	}
+	logMessage(SUCCESS, ("[lanhub] authenticated, hub npub " + LanHubCrypto::npubEncode(hubPub_)).c_str());
+	logToFile(cfg_.gpuIndex, "lanhub auth ok: hub_pubkey=" + hubPub_);
+	return true;
+}
+
+bool PoolClient::reconnect(std::string& error) {
+	stopHeartbeat();
+	authMode_ = false;
+	hubPub_.clear();
+	pairKey_.clear();
+
+	if (!normalizeIdentity(error)) return false;
+	if (!secretHex_.empty() && !authenticate(error)) return false;
+	return fetchStatus(status_, error);
+}
+
+bool PoolClient::apiRequest(const std::string& method, const std::string& url,
+	const std::string& jsonBody, long& httpStatus, JsonValue& response,
+	std::string& error) {
+	std::string body = jsonBody;
+
+	if (method == "POST" && authMode_) {
+		std::string nonce;
+		std::string ciphertext;
+		if (!LanHubCrypto::encryptStatic(pairKey_, clientPub_, jsonBody, nonce, ciphertext, error)) {
+			error = "v2 envelope encryption failed: " + error;
+			return false;
 		}
+		std::ostringstream outer;
+		outer << "{\"pubkey\":" << jsonQuote(clientPub_)
+			<< ",\"enc\":{\"v\":2,\"nonce\":" << jsonQuote(nonce)
+			<< ",\"ciphertext\":" << jsonQuote(ciphertext) << "}}";
+		body = outer.str();
+	}
 
-		if (shouldPing && !hexSnapshot.empty()) {
-			bool ok = sendPing(hexSnapshot);
-			if (!ok) {
-				logToFile(config.gpuIndex, "ERROR pingLoop(): sendPing failed | worker=" + config.workerName + " | hex=" + hexSnapshot);
+	HttpResult http = LanHubHttp::request(method, url, body, 15000);
+	if (!http.transportOk) {
+		error = "transport error for " + url + ": " + http.error;
+		return false;
+	}
+	httpStatus = http.status;
+	response = JsonValue();
+	std::string jsonError;
+
+	if (!http.body.empty()) {
+		if (!JsonValue::parse(http.body, response, jsonError)) {
+			error = "invalid JSON from " + url + " (HTTP " + std::to_string(http.status) + "): " + jsonError;
+			return false;
+		}
+	}
+
+	// Business responses are sealed with the v2 static channel once auth is on.
+	if (authMode_ && response.isObject() && response.has("enc")) {
+		const JsonValue& env = response["enc"];
+		if (env.intOr("v", 0) != 2) {
+			error = "unsupported response envelope version";
+			return false;
+		}
+		std::string plaintext;
+		if (!LanHubCrypto::decryptStatic(pairKey_, hubPub_,
+			env.stringOr("nonce"), env.stringOr("ciphertext"), plaintext, error)) {
+			error = "cannot decrypt the hub response envelope: " + error;
+			return false;
+		}
+		JsonValue inner;
+		if (!JsonValue::parse(plaintext, inner, jsonError)) {
+			error = "decrypted response is not valid JSON: " + jsonError;
+			return false;
+		}
+		response = inner;
+	}
+
+	return true;
+}
+
+bool PoolClient::apiGet(const std::string& pathTemplate, JsonValue& response, std::string& error) {
+	long httpStatus = 0;
+	if (!apiRequest("GET", cfg_.urlFor(pathTemplate), std::string(), httpStatus, response, error)) {
+		return false;
+	}
+	if (httpStatus != 200) {
+		error = "HTTP " + std::to_string(httpStatus) + ": " + detailOr(response, "empty response");
+		return false;
+	}
+	return true;
+}
+
+bool PoolClient::apiPost(const std::string& pathTemplate, const std::string& jsonBody,
+	long long chunkId, long& httpStatus, JsonValue& response, std::string& error) {
+	return apiRequest("POST", cfg_.urlFor(pathTemplate, chunkId), jsonBody, httpStatus, response, error);
+}
+
+bool PoolClient::fetchStatus(LanHubStatus& out, std::string& error) {
+	JsonValue doc;
+	if (!apiGet(cfg_.statusPath, doc, error)) return false;
+
+	const JsonValue& meta = doc["meta"];
+	if (!meta.isObject()) {
+		error = "/api/status response has no meta object";
+		return false;
+	}
+
+	LanHubStatus st;
+	st.puzzleNumber = meta.intOr("puzzle_number", 0);
+	st.totalChunks = meta.intOr("total_chunks", 0);
+	st.completedChunks = meta.intOr("completed_chunks", 0);
+	st.target = meta.stringOr("target");
+	st.hash160 = meta.stringOr("hash160");
+	st.rangeStart = meta.stringOr("range_start");
+	st.rangeEnd = meta.stringOr("range_end");
+	st.solved = meta.boolOr("solved", false);
+	st.checkCompressed = meta.boolOr("check_compressed_pk", true);
+	st.checkUncompressed = meta.boolOr("check_uncompressed_pk", false);
+	st.powEnabled = doc.boolOr("pow_enabled", false);
+	st.terminated = doc.boolOr("terminated", false);
+	st.code = doc.stringOr("code");
+	st.detail = doc.stringOr("detail");
+
+	if (meta.has("hash160")) {
+		const JsonValue& h = meta["hash160"];
+		if (h.isString() && !h.asString().empty()) st.hash160 = h.asString();
+	}
+
+	status_ = st;
+	out = st;
+	if (st.solved) solved_.store(true);
+	if (st.terminated) terminated_.store(true);
+	if (!st.detail.empty()) setDetail(st.detail);
+	return true;
+}
+
+bool PoolClient::claim(LanHubClaim& claim, std::string& error) {
+	claim = LanHubClaim();
+
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_)
+		<< ",\"count\":1"
+		<< ",\"capability\":" << (unsigned long long)cfg_.capability << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.claimPath, body.str(), 0, httpStatus, doc, error)) return false;
+
+	claim.solved = doc.boolOr("solved", false);
+	claim.terminated = doc.boolOr("terminated", false);
+	claim.code = doc.stringOr("code");
+	claim.detail = doc.stringOr("detail");
+
+	const JsonValue& chunks = doc["chunks"];
+	if (chunks.isArray()) {
+		for (std::size_t i = 0; i < chunks.size(); ++i) {
+			const JsonValue& item = chunks[i];
+			if (!item.isObject()) continue;
+			LanHubChunk chunk;
+			chunk.id = item.intOr("id", 0);
+			chunk.currentHex = lowerCopy(item.stringOr("current_hex"));
+			chunk.endHex = lowerCopy(item.stringOr("end_hex"));
+			const JsonValue& task = item["task"];
+			if (task.isObject()) {
+				chunk.hasTask = true;
+				chunk.task.taskId = task.intOr("task_id", 0);
+				chunk.task.xHex = lowerCopy(task.stringOr("x_hex"));
+				chunk.task.yHex = lowerCopy(task.stringOr("y_hex"));
+				const JsonValue& proofs = task["proof_hash160s"];
+				if (proofs.isArray()) {
+					for (std::size_t j = 0; j < proofs.size(); ++j) {
+						if (proofs[j].isString()) chunk.task.proofHash160s.push_back(lowerCopy(proofs[j].asString()));
+					}
+				}
+				if (!chunk.task.valid()) {
+					logToFile(cfg_.gpuIndex, "claim: ignoring malformed pow task on chunk " +
+						std::to_string(chunk.id));
+					chunk.hasTask = false;
+				}
+			}
+			claim.chunks.push_back(chunk);
+		}
+	}
+
+	claim.granted = (int)doc.intOr("granted", (long long)claim.chunks.size());
+	applyStopFlags(doc);
+
+	if (httpStatus != 200) {
+		error = "claim failed (HTTP " + std::to_string(httpStatus) + "): " + detailOr(doc, "no detail");
+		return true;
+	}
+
+	if (claim.granted > 0 && claim.chunks.empty()) {
+		error = "claim says granted=" + std::to_string(claim.granted) + " but chunks[] is empty";
+	}
+
+	return true;
+}
+
+void PoolClient::beginChunk(const LanHubChunk& chunk) {
+	stopHeartbeat();
+
+	{
+		std::lock_guard<std::mutex> lock(foundMutex_);
+		foundKeys_.clear();
+		proofAddrToHash_.clear();
+		proofHash160s_.clear();
+
+		if (chunk.hasTask) {
+			proofHash160s_ = chunk.task.proofHash160s;
+			for (std::size_t i = 0; i < proofHash160s_.size(); ++i) {
+				const std::string& h = proofHash160s_[i];
+				std::string addr = LanHubCrypto::p2pkhFromHash160(h);
+				if (!addr.empty()) proofAddrToHash_[addr] = h;
 			}
 		}
+		expectedProofs_ = proofHash160s_.size();
 	}
 
-	logToFile(config.gpuIndex, "PING pingLoop(): Exited | worker=" + config.workerName);
+	leaseLost_.store(false);
+	winLost_.store(false);
+	winReported_.store(false);
+
+	heartbeatChunkId_.store(chunk.id);
+	heartbeatRunning_.store(true);
+	heartbeatThread_ = std::thread(&PoolClient::heartbeatLoop, this);
+
+	logToFile(cfg_.gpuIndex, "chunk " + std::to_string(chunk.id) + " begin: window=[" +
+		chunk.currentHex + ", " + chunk.endHex + ") pow=" + (chunk.hasTask ? "yes" : "no") +
+		" proofs=" + std::to_string(expectedProofs_));
 }
 
-void PoolClient::startPing(const std::string& hex) {
+void PoolClient::endChunk() {
+	stopHeartbeat();
+}
+
+void PoolClient::startHeartbeat(long long chunkId) {
+	heartbeatChunkId_.store(chunkId);
+	if (heartbeatRunning_.load()) return;
+	heartbeatRunning_.store(true);
+	heartbeatThread_ = std::thread(&PoolClient::heartbeatLoop, this);
+}
+
+void PoolClient::stopHeartbeat() {
+	if (!heartbeatRunning_.exchange(false)) {
+		if (heartbeatThread_.joinable()) heartbeatThread_.join();
+		return;
+	}
+	if (heartbeatThread_.joinable()) heartbeatThread_.join();
+}
+
+void PoolClient::heartbeatLoop() {
+	int elapsed = 0;
+	while (heartbeatRunning_.load()) {
+		for (int i = 0; i < 10 && heartbeatRunning_.load(); ++i) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+		elapsed++;
+		if (!heartbeatRunning_.load()) break;
+		// heartbeatSeconds_ ticks of 1s each
+		if (elapsed < heartbeatSeconds_) continue;
+		elapsed = 0;
+
+		std::string error;
+		if (!heartbeatOnce(error)) {
+			logToFile(cfg_.gpuIndex, "heartbeat failed: " + error);
+		}
+		if (leaseLost_.load() || solved_.load() || terminated_.load()) {
+			// Keep the thread alive but idle; endChunk() joins it.
+			heartbeatRunning_.store(false);
+		}
+	}
+}
+
+bool PoolClient::heartbeatNow(std::string& error) {
+	return heartbeatOnce(error);
+}
+
+bool PoolClient::heartbeatOnce(std::string& error) {
+	long long chunkId = heartbeatChunkId_.load();
+	if (chunkId <= 0) return true;
+
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_) << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.heartbeatPath, body.str(), chunkId, httpStatus, doc, error)) return false;
+
+	if (httpStatus == 404 || httpStatus == 409) {
+		leaseLost_.store(true);
+		setDetail(detailOr(doc, "lease lost"));
+		logToFile(cfg_.gpuIndex, "chunk " + std::to_string(chunkId) +
+			" heartbeat: lease lost (HTTP " + std::to_string(httpStatus) + ")");
+		return true;
+	}
+	if (httpStatus != 200) {
+		error = "heartbeat HTTP " + std::to_string(httpStatus) + ": " + detailOr(doc, "no detail");
+		return false;
+	}
+	applyStopFlags(doc);
+	return true;
+}
+
+bool PoolClient::submitPow(const LanHubChunk& chunk, const std::string& hashedProofKey,
+	LanHubReply& reply, std::string& error) {
+	reply = LanHubReply();
+	if (!chunk.hasTask) {
+		error = "chunk has no pow task";
+		return false;
+	}
+
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_)
+		<< ",\"task_id\":" << chunk.task.taskId
+		<< ",\"chunk_id\":" << chunk.id
+		<< ",\"hashed_proof_key\":" << jsonQuote(lowerCopy(hashedProofKey)) << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.powPath, body.str(), 0, httpStatus, doc, error)) return false;
+
+	reply.httpStatus = httpStatus;
+	reply.ok = (httpStatus == 200 && doc.boolOr("ok", true));
+	reply.solved = doc.boolOr("solved", false);
+	reply.terminated = doc.boolOr("terminated", false);
+	reply.code = doc.stringOr("code");
+	reply.taskId = doc.intOr("task_id", chunk.task.taskId);
+	reply.chunkId = doc.intOr("chunk_id", chunk.id);
+	reply.keysScanned = doc.intOr("keys_scanned", 0);
+	reply.detail = detailText(doc);
+
+	if (httpStatus == 404 || httpStatus == 409) leaseLost_.store(true);
+	applyStopFlags(doc);
+	setDetail(reply.detail);
+	return true;
+}
+
+bool PoolClient::submitWin(long long chunkId, const std::string& privateKey,
+	LanHubReply& reply, std::string& error) {
+	reply = LanHubReply();
+
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_)
+		<< ",\"chunk_id\":" << chunkId;
+	if (authMode_) {
+		body << ",\"private_key\":" << jsonQuote(privateKey);
+	}
+	body << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.winPath, body.str(), 0, httpStatus, doc, error)) return false;
+
+	// The lease may have been reclaimed while the scan was running.  lanhub has
+	// an external-win path for exactly this case: omit chunk_id, supply the
+	// private key, and the hub locates the chunk itself.  Retrying there means a
+	// genuinely found key still reaches the hub (and its sweep watchdog).
+	if ((httpStatus == 404 || httpStatus == 409) && authMode_) {
+		std::ostringstream external;
+		external << "{\"worker_id\":" << jsonQuote(wireId_)
+			<< ",\"private_key\":" << jsonQuote(privateKey) << "}";
+		long retryStatus = 0;
+		JsonValue retryDoc;
+		std::string retryError;
+		if (apiPost(cfg_.winPath, external.str(), 0, retryStatus, retryDoc, retryError)) {
+			httpStatus = retryStatus;
+			doc = retryDoc;
+			error.clear();
+		} else {
+			logToFile(cfg_.gpuIndex, "external win retry failed: " + retryError);
+		}
+	}
+
+	reply.httpStatus = httpStatus;
+	reply.ok = (httpStatus == 200 && doc.boolOr("ok", true));
+	reply.solved = doc.boolOr("solved", false);
+	reply.terminated = doc.boolOr("terminated", false);
+	reply.detail = detailText(doc);
+
+	if (httpStatus == 200) {
+		winReported_.store(true);
+		solved_.store(true);
+	} else if (httpStatus == 409) {
+		// Somebody else solved first; the key was still handed to the hub.
+		winLost_.store(true);
+		solved_.store(true);
+	} else if (httpStatus == 404) {
+		winLost_.store(true);
+		leaseLost_.store(true);
+	}
+	setDetail(reply.detail);
+	return true;
+}
+
+bool PoolClient::releaseChunk(long long chunkId, LanHubReply& reply, std::string& error) {
+	reply = LanHubReply();
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_) << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.releasePath, body.str(), chunkId, httpStatus, doc, error)) return false;
+
+	reply.httpStatus = httpStatus;
+	reply.ok = (httpStatus == 200);
+	reply.detail = detailText(doc);
+	if (httpStatus == 404 || httpStatus == 409) leaseLost_.store(true);
+	setDetail(reply.detail);
+	return true;
+}
+
+bool PoolClient::doneChunk(long long chunkId, LanHubReply& reply, std::string& error) {
+	reply = LanHubReply();
+	std::ostringstream body;
+	body << "{\"worker_id\":" << jsonQuote(wireId_) << "}";
+
+	long httpStatus = 0;
+	JsonValue doc;
+	if (!apiPost(cfg_.donePath, body.str(), chunkId, httpStatus, doc, error)) return false;
+
+	reply.httpStatus = httpStatus;
+	reply.ok = (httpStatus == 200);
+	reply.detail = detailText(doc);
+	if (httpStatus == 404 || httpStatus == 409) leaseLost_.store(true);
+	setDetail(reply.detail);
+	return true;
+}
+
+void PoolClient::onKeyFound(const std::string& address, const std::string& privateKey) {
+	std::string key = normalizeKeyHex(privateKey);
+	if (!isHexString(key, 32)) {
+		logToFile(cfg_.gpuIndex, "key-found callback: invalid private key for address " + address);
+		return;
+	}
 	{
-		std::lock_guard<std::mutex> lock(pingMutex);
-		currentRangeHex = hex;
+		std::lock_guard<std::mutex> lock(foundMutex_);
+		foundKeys_[address] = key;
 	}
-
-	std::string maskedHex = hex;
-	if (maskedHex.length() >= 2 && config.untrustedComputer) {
-		maskedHex[1] = '*';
-		maskedHex[maskedHex.length() - 1] = '*';
-	}
-
-	if (!shouldPing) {
-		shouldPing = true;
-		pingThread = std::thread(&PoolClient::pingLoop, this);
-
-		std::cout << "[PING] Thread started for worker: " << config.workerName << std::endl;
-		std::cout.flush();
-		logToFile(config.gpuIndex, "PING startPing(): Thread started | worker=" + config.workerName + " | hex=" + maskedHex);
-	}
-	else {
-		std::cout << "[PING] Range updated to: " << maskedHex << " for worker: " << config.workerName << std::endl;
-		std::cout.flush();
-		logToFile(config.gpuIndex, "PING startPing(): Range updated | worker=" + config.workerName + " | hex=" + maskedHex);
+	if (!proofAddrToHash_.empty()) {
+		// Only log proof hits; the target hit is reported by main.cpp.
+		std::lock_guard<std::mutex> lock(foundMutex_);
+		std::map<std::string, std::string>::const_iterator it = proofAddrToHash_.find(address);
+		if (it != proofAddrToHash_.end()) {
+			logToFile(cfg_.gpuIndex, "pow proof key found: hash160=" + it->second);
+		}
 	}
 }
 
-void PoolClient::stopPing() {
-	if (shouldPing) {
-		logToFile(config.gpuIndex, "PING stopPing(): Stopping | worker=" + config.workerName);
-
-		shouldPing = false;
-
-		if (pingThread.joinable()) {
-			pingThread.join();
-		}
-
-		{
-			std::lock_guard<std::mutex> lock(pingMutex);
-			currentRangeHex.clear();
-		}
-
-		logToFile(config.gpuIndex, "PING stopPing(): Stopped | worker=" + config.workerName);
-	}
+bool PoolClient::hasProofKeys() const {
+	return proofKeyCount() > 0;
 }
 
-void PoolClient::reset() {
-	foundKeys.clear();
+std::size_t PoolClient::proofKeyCount() const {
+	std::lock_guard<std::mutex> lock(foundMutex_);
+	std::size_t n = 0;
+	for (std::size_t i = 0; i < proofHash160s_.size(); ++i) {
+		std::string addr = LanHubCrypto::p2pkhFromHash160(proofHash160s_[i]);
+		if (foundKeys_.find(addr) != foundKeys_.end()) ++n;
+	}
+	return n;
+}
+
+bool PoolClient::hasAllProofKeys() const {
+	if (expectedProofs_ == 0) return false;
+	return proofKeyCount() == expectedProofs_;
+}
+
+std::string PoolClient::buildProofDigest(std::string& error) const {
+	std::lock_guard<std::mutex> lock(foundMutex_);
+	if (expectedProofs_ == 0) {
+		error = "no pow proof targets for this chunk";
+		return std::string();
+	}
+
+	std::vector<std::string> keys;
+	for (std::size_t i = 0; i < proofHash160s_.size(); ++i) {
+		std::string addr = LanHubCrypto::p2pkhFromHash160(proofHash160s_[i]);
+		std::map<std::string, std::string>::const_iterator it = foundKeys_.find(addr);
+		if (it == foundKeys_.end()) {
+			error = "missing pow proof key for hash160 " + proofHash160s_[i];
+			return std::string();
+		}
+		keys.push_back(lowerCopy(it->second));
+	}
+
+	// Digest input = ascending 32-byte big-endian keys, concatenated.  The keys
+	// are fixed-width lowercase hex, so lexicographic order == numeric order.
+	std::sort(keys.begin(), keys.end());
+	std::string raw;
+	raw.reserve(keys.size() * 32);
+	for (std::size_t i = 0; i < keys.size(); ++i) {
+		if (!isHexString(keys[i], 32)) {
+			error = "invalid proof key hex";
+			return std::string();
+		}
+		std::string bytes;
+		std::string hexError;
+		if (!LanHubCrypto::fromHex(keys[i], bytes, hexError)) {
+			error = hexError;
+			return std::string();
+		}
+		raw += bytes;
+	}
+	return LanHubCrypto::sha256Hex(raw);
+}
+
+std::string PoolClient::proofAddressForHash160(const std::string& hash160Hex) const {
+	return LanHubCrypto::p2pkhFromHash160(hash160Hex);
+}
+
+std::string PoolClient::targetAddress() const {
+	return target_;
+}
+
+std::string PoolClient::lastDetail() const {
+	std::lock_guard<std::mutex> lock(stateMutex_);
+	return lastDetail_;
+}
+
+void PoolClient::setDetail(const std::string& detail) {
+	if (detail.empty()) return;
+	std::lock_guard<std::mutex> lock(stateMutex_);
+	lastDetail_ = detail;
+}
+
+void PoolClient::applyStopFlags(const JsonValue& doc) {
+	if (doc.boolOr("terminated", false)) terminated_.store(true);
+	if (doc.boolOr("solved", false)) solved_.store(true);
+	std::string detail = doc.stringOr("detail");
+	if (!detail.empty()) setDetail(detail);
 }

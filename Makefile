@@ -8,7 +8,8 @@ SRC = Base58.cpp IntGroup.cpp main.cpp Random.cpp \
       Vanity.cpp GPU/GPUGenerate.cpp hash/ripemd160.cpp \
       hash/sha256.cpp hash/sha512.cpp hash/ripemd160_sse.cpp \
       hash/sha256_sse.cpp Bech32.cpp Wildcard.cpp \
-      Pool/PoolConfig.cpp Pool/PoolClient.cpp Pool/Logger.cpp
+      Pool/PoolConfig.cpp Pool/PoolClient.cpp Pool/Logger.cpp \
+      Pool/LanHubJson.cpp Pool/LanHubCrypto.cpp Pool/LanHubHttp.cpp
 
 OBJDIR = obj
 
@@ -33,7 +34,8 @@ OBJET = $(addprefix $(OBJDIR)/, \
         hash/ripemd160.o hash/sha256.o hash/sha512.o \
         hash/ripemd160_sse.o hash/sha256_sse.o \
         GPU/GPUEngine.o Bech32.o Wildcard.o \
-        Pool/PoolConfig.o Pool/PoolClient.o Pool/Logger.o)
+        Pool/PoolConfig.o Pool/PoolClient.o Pool/Logger.o \
+        Pool/LanHubJson.o Pool/LanHubCrypto.o Pool/LanHubHttp.o)
 
 else
 
@@ -42,7 +44,8 @@ OBJET = $(addprefix $(OBJDIR)/, \
         IntMod.o Point.o SECP256K1.o Vanity.o GPU/GPUGenerate.o \
         hash/ripemd160.o hash/sha256.o hash/sha512.o \
         hash/ripemd160_sse.o hash/sha256_sse.o Bech32.o Wildcard.o \
-		Pool/PoolConfig.o Pool/PoolClient.o Pool/Logger.o)
+		Pool/PoolConfig.o Pool/PoolClient.o Pool/Logger.o \
+		Pool/LanHubJson.o Pool/LanHubCrypto.o Pool/LanHubHttp.o)
 
 endif
 

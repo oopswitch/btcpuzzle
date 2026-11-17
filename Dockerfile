@@ -1,16 +1,14 @@
-# btcpuzzle.info Docker file
+# btcpuzzle lanhub client Docker image
 
 # -------- BUILD STAGE --------
 FROM nvidia/cuda:12.8.0-devel-ubuntu22.04 AS build
-
-ARG BUILD_HASH
 
 WORKDIR /build
 RUN apt-get update && apt-get install -y \
     build-essential g++-9 libcurl4-openssl-dev libssl-dev
 
 COPY . .
-RUN make gpu=1 all BUILD_HASH="${BUILD_HASH}"
+RUN make gpu=1 all
 
 
 # -------- RUNTIME STAGE --------
@@ -18,23 +16,21 @@ FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04
 
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
-    build-essential libcurl4-openssl-dev libssl-dev dos2unix \
-    ca-certificates
+    libstdc++6 libcurl4-openssl-dev libssl-dev dos2unix ca-certificates
 
-ENV PUZZLE=71
-ENV USERTOKEN=""
+# Hub connection (all of these are written into /app/config.toml at startup).
+ENV LANHUB_URI=""
 ENV WORKERNAME=""
-ENV APISHARE=""
-ENV PUBKEY=""
-ENV TELEGRAM_TOKEN=""
-ENV TELEGRAM_CHATID=""
-ENV CUSTOM_RANGE=""
-ENV CLOUDSEARCH_MODE="false"
-ENV SAVE_KEY="false"
+ENV CAPABILITY="1099511627776"
+ENV HEARTBEAT="30"
+
+# Client identity.  LANHUB_NSEC is nsec1... (or 64-hex); LANHUB_HUB_NPUB pins
+# the hub (leave empty to trust the first auth).
+ENV LANHUB_NSEC=""
+ENV LANHUB_HUB_NPUB=""
 
 COPY --from=build /build/vanitysearch /app/btcpuzzle
-COPY btcpuzzle.sh /app/btcpuzzle.sh
-COPY pool.conf /app/pool.conf
+COPY btcpuzzle.sh config.example.toml /app/
 
 RUN dos2unix /app/btcpuzzle.sh && \
     chmod +x /app/btcpuzzle.sh && \

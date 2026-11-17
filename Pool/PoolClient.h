@@ -1,133 +1,148 @@
-// Pool API Client - handles communication with btcpuzzle.info
+// lanhub pool client.
+//
+// This replaces the btcpuzzle.info HTTP client.  The scanning core is untouched:
+// the client still hands VanitySearch a keyspace window plus a list of target
+// addresses, and proof keys are still collected from the normal key-found
+// callback.  What changed is where the window and the targets come from:
+//
+//   POST /api/auth            once, proves the client's npub and learns the hub
+//   GET  /api/status          target address / puzzle number / solved / pow flag
+//   POST /api/chunks/claim    window [current,end) + optional pow task
+//   POST /api/chunks/{id}/heartbeat   keep the lease alive
+//   POST /api/pow             submit SHA256(sorted 32B proof keys) on success
+//   POST /api/win             report a real target hit (with private key)
+//   POST /api/chunks/{id}/release     give the window back on failure
+//
+// All business POSTs are sealed with the lanhub v2 static ECDH envelope once
+// auth succeeded (see LanHubCrypto).  Endpoints, identity keys and capability
+// come from PoolConfig, never from compiled-in constants.
 
 #ifndef POOL_CLIENT_H
 #define POOL_CLIENT_H
 
-#include <string>
-#include <vector>
-#include <map>
-#include <thread>
 #include <atomic>
-#include <chrono>
-#include <curl/curl.h>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "LanHubJson.h"
+#include "LanHubTypes.h"
 #include "PoolConfig.h"
-#include <openssl/sha.h>
-#include <openssl/rsa.h>
-#include <openssl/pem.h>
-#include <openssl/err.h>
 
-// Range data received from API
-struct RangeData {
-    std::string hex;
-    std::string targetAddress;
-    std::vector<std::string> proofOfWorkAddresses;
-    std::vector<std::string> rewardAddresses;
-    std::string rangeStart;
-    std::string rangeEnd;
-    bool success;
-    std::string error;
-};
-
-// Found key information
-struct FoundKey {
-    std::string address;
-    std::string privateKey;
-    bool isProof;
-    bool isReward;
-    bool isTarget;
-};
+class Secp256K1;
+class LanHubCrypto;
 
 class PoolClient {
-private:
-    PoolConfig config;
-    CURL* curl;
-    RSA* publicKey;
-    void* secureHandler;  // SecureKeyHandler* (forward declaration to avoid circular include)
-
-    std::thread pingThread;
-    std::atomic<bool> shouldPing;
-    std::string currentRangeHex;
-
-    std::map<std::string, FoundKey> foundKeys;
-    int rangesScanned;
-    int keysFound;
-    time_t startTime;
-
-    // HTTP request methods
-    std::string httpGet(const std::string& url, const std::map<std::string, std::string>& headers = {});
-    std::string httpPost(
-        const std::string& url,
-        const std::string& data,
-        const std::map<std::string, std::string>& headers = {});
-    std::string httpPut(
-        const std::string& url,
-        const std::string& data,
-        const std::map<std::string, std::string>& headers,
-        long& httpCode);
-
-    // Simple JSON parsing (for basic operations without external library)
-    std::string extractJsonValue(const std::string& json, const std::string& key);
-    std::vector<std::string> extractJsonArray(const std::string& json, const std::string& key);
-
-    // Calculate SHA256 hash of concatenated proof keys
-    std::string calculateProofHash(const std::vector<std::string>& keys);
-
-    bool loadPublicKeyFromString();
-    std::string base64Encode(const unsigned char* data, size_t len);
-
-    // Notification methods
-    bool sendTelegram(const std::string& message);
-    bool sendApiShare(const std::string& status, const std::map<std::string, std::string>& data);
-
-    std::string trim(const std::string& str);
-
 public:
-    PoolClient(const PoolConfig& cfg);
-    ~PoolClient();
+	PoolClient(const PoolConfig& cfg, Secp256K1* secp);
+	~PoolClient();
 
-    // Initialize client (setup CURL, load encryption keys if needed)
-    bool init();
+	// Normalizes identity, authenticates (when configured) and fetches /api/status.
+	bool init(std::string& error);
 
-    // Get new range from pool API
-    RangeData getRange(int gpuIndex);
+	// Re-run auth + status (e.g. the hub restarted or the first init failed).
+	bool reconnect(std::string& error);
 
-    // Submit completed range with proof keys
-    bool submitRange(const std::string& hex, const std::vector<std::string>& proofKeys);
+	bool fetchStatus(LanHubStatus& status, std::string& error);
+	bool claim(LanHubClaim& claim, std::string& error);
 
-    // Handle found key (called by VanitySearch callback)
-    void onKeyFound(const std::string& address, const std::string& privateKey);
+	// Claim lifecycle.  beginChunk clears the found-key cache and starts the
+	// heartbeat thread; endChunk stops it.
+	void beginChunk(const LanHubChunk& chunk);
+	void endChunk();
+	bool heartbeatNow(std::string& error);
 
-	// Submit encrypted key to pool (for untrusted computer mode, need save_key=true)
-    bool submitKey(const std::string& encryptedKey);
+	// Terminal reports.  Return false only on transport/parse failure; inspect
+	// reply.httpStatus for the lanhub semantics (400/404/409/...).
+	bool submitPow(const LanHubChunk& chunk, const std::string& hashedProofKey,
+		LanHubReply& reply, std::string& error);
+	bool submitWin(long long chunkId, const std::string& privateKey,
+		LanHubReply& reply, std::string& error);
+	bool releaseChunk(long long chunkId, LanHubReply& reply, std::string& error);
+	bool doneChunk(long long chunkId, LanHubReply& reply, std::string& error);
 
-	// Ping mechanism to keep worker active on pool
-    void startPing(const std::string& hex);
-    void stopPing();
-    void pingLoop();
-    bool sendPing(const std::string& hex);
+	// Key-found callback plumbing (called from VanitySearch's GPU thread).
+	void onKeyFound(const std::string& address, const std::string& privateKey);
+	bool hasProofKeys() const;
+	bool hasAllProofKeys() const;
+	std::size_t proofKeyCount() const;
+	std::string buildProofDigest(std::string& error) const;
+	std::string proofAddressForHash160(const std::string& hash160Hex) const;
 
-    // Check if all proof keys for current range are found
-    bool hasAllProofKeys(const RangeData& range);
+	// Last /api/status snapshot.
+	const LanHubStatus& status() const { return status_; }
+	std::string targetAddress() const;
+	std::string workerId() const { return wireId_; }
+	bool authenticated() const { return authMode_; }
+	bool solved() const { return solved_.load(); }
+	bool terminated() const { return terminated_.load(); }
+	bool leaseLost() const { return leaseLost_.load(); }
+	bool winReported() const { return winReported_.load(); }
+	bool winLost() const { return winLost_.load(); }
+	std::string lastDetail() const;
+	const PoolConfig& config() const { return cfg_; }
+	LanHubCrypto* crypto() { return crypto_; }
 
-    // Get list of found proof keys
-    std::vector<std::string> getProofKeys(const RangeData& range);
-    std::string encryptData(const std::string& data);
-    
+private:
+	bool normalizeIdentity(std::string& error);
+	bool authenticate(std::string& error);
+	void startHeartbeat(long long chunkId);
+	void stopHeartbeat();
+	void heartbeatLoop();
+	bool heartbeatOnce(std::string& error);
 
-    // Send notifications
-    bool notifyWorkerStarted();
-    bool notifyWorkerStopped();
-    bool notifyRangeScanned(const std::string& hex);
-    bool notifyTargetFound(const std::string& address, const std::string& encryptedKey);
+	// Performs one request; wraps/decrypts the v2 envelope when authMode_ is on.
+	bool apiRequest(const std::string& method, const std::string& url,
+		const std::string& jsonBody, long& httpStatus, JsonValue& response,
+		std::string& error);
+	bool apiGet(const std::string& pathTemplate, JsonValue& response, std::string& error);
+	bool apiPost(const std::string& pathTemplate, const std::string& jsonBody,
+		long long chunkId, long& httpStatus, JsonValue& response, std::string& error);
 
-    // Reset for new range
-    void reset();
+	void setDetail(const std::string& detail);
+	void applyStopFlags(const JsonValue& doc);
+
+	PoolConfig cfg_;
+	Secp256K1* secp_;
+	LanHubCrypto* crypto_;
+
+	bool authMode_;
+	std::string secretHex_;
+	std::string clientPub_;
+	std::string hubPub_;
+	std::string expectedHubPub_;
+	std::string pairKey_;
+	std::string wireId_;
+
+	LanHubStatus status_;
+	std::string target_;
+
+	// proof task for the current chunk
+	std::size_t expectedProofs_;
+	std::vector<std::string> proofHash160s_;
+	std::map<std::string, std::string> proofAddrToHash_; // synthetic P2PKH -> hash160
+
+	mutable std::mutex foundMutex_;
+	std::map<std::string, std::string> foundKeys_; // address -> private key hex
+
+	mutable std::mutex stateMutex_;
+	std::string lastDetail_;
+
+	std::atomic<bool> solved_;
+	std::atomic<bool> terminated_;
+	std::atomic<bool> leaseLost_;
+	std::atomic<bool> winReported_;
+	std::atomic<bool> winLost_;
+
+	std::thread heartbeatThread_;
+	std::atomic<bool> heartbeatRunning_;
+	std::atomic<long long> heartbeatChunkId_;
+	int heartbeatSeconds_;
 };
 
-// CURL write callback (used internally by httpGet/httpPost)
-static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
-    ((std::string*)userp)->append((char*)contents, size * nmemb);
-    return size * nmemb;
-}
+// Application log (kept here because main.cpp and the client share it).
+void logToFile(int gpuIndex, const std::string& msg);
 
 #endif // POOL_CLIENT_H

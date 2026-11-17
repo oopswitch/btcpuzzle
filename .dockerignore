@@ -1,0 +1,11 @@
+.git/
+.gitignore
+build/
+x64/
+refs/
+tests/
+*.log
+WINNER_*.txt
+poolclient.log
+config.toml
+identity.json

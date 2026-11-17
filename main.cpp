@@ -1,4 +1,4 @@
-﻿/*
+/*
  * This file is part of the VanitySearch distribution (https://github.com/JeanLucPons/VanitySearch).
  * Copyright (c) 2019 Jean Luc PONS.
  *
@@ -18,6 +18,8 @@
 #include "Timer.h"
 #include "Vanity.h"
 #include "SECP256k1.h"
+#include "Base58.h"
+#include "Bech32.h"
 #include <fstream>
 #include <string>
 #include <string.h>
@@ -26,12 +28,15 @@
 #include "hash/sha256.h"
 #include "Pool/PoolConfig.h"
 #include "Pool/PoolClient.h"
+#include "Pool/LanHubCrypto.h"
 #include <iostream>
-#include <filesystem>
+#include <atomic>
+#include <cstdint>
 #include <thread>
 #include <chrono>
 #include <regex>
 #include <mutex>
+#include <map>
 #include <cstdlib>
 #include <cstdio>
 #include "Pool/Logger.h"
@@ -39,6 +44,7 @@
 #ifdef _WIN32
 #include <direct.h>
 #else
+#include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #endif
@@ -46,10 +52,7 @@
 
 class VanitySearch;
 
-#define RELEASE "1.17 Linux with BitCrack integration - btcpuzzle.info official client"
-
-bool g_poolMode = true;
-PoolConfig g_poolConfig;
+#define RELEASE "2.0 lanhub pool client"
 
 using namespace std;
 
@@ -67,28 +70,6 @@ extern std::mutex logMutex;
 extern void logToFile(int gpuIndex, const std::string & msg);
 
 // ------------------------------------------------------------------------------------------
-
-void printUsage() {
-
-	fprintf(stdout, "VanitySearch [-check] [-u] [-b] [-stop] [-i inputfile]\n");
-	fprintf(stdout, "             [-gpuId gpuId1[,gpuId2,...]] [-o outputfile] [-check] [address]\n");
-	fprintf(stdout, " address: address to search\n");
-	fprintf(stdout, " -u: Search uncompressed addresses\n");
-	fprintf(stdout, " -b: Search both uncompressed or compressed addresses\n");
-	fprintf(stdout, " -stop: Stop when all addresses are found\n");
-	fprintf(stdout, " -i inputfile: Get list of addresses to search from specified file\n");
-	fprintf(stdout, " -o outputfile: Output results to the specified file\n");
-	fprintf(stdout, " -gpu gpuId1,gpuId2,...: List of GPU(s) to use, default is 0\n");
-	fprintf(stdout, " -l: List cuda enabled devices\n");
-	fprintf(stdout, " -check: Check CPU and GPU kernel vs CPU\n");
-	fprintf(stdout, " --keyspace START \n");
-	fprintf(stdout, "            START:END \n");
-	fprintf(stdout, "            START:+COUNT \n");
-	fprintf(stdout, "            :+COUNT \n");
-	fprintf(stdout, "            :END \n");
-	fprintf(stdout, "            Where START, END, COUNT are in hex format\n");
-	exit(-1);
-}
 
 int getInt(string name, char* v) {
 
@@ -479,499 +460,625 @@ void reconstructAdd(Secp256K1 * secp, string fileName, string outputFile, string
 	}
 }
 
+// ---------------------------------------------------------------------------
+// lanhub pool mode
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool fileExists(const std::string& path) {
+	FILE* f = fopen(path.c_str(), "rb");
+	if (!f) return false;
+	fclose(f);
+	return true;
+}
+
+std::string exeDirectory() {
+	char buf[4096];
+	buf[0] = '\0';
+#ifdef _WIN32
+	DWORD n = GetModuleFileNameA(NULL, buf, (DWORD)sizeof(buf));
+	if (n == 0 || n >= sizeof(buf)) return std::string();
+	char* slash = strrchr(buf, '\\');
+	if (!slash) return std::string();
+	*slash = '\0';
+	return std::string(buf);
+#else
+	ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+	if (n <= 0) return std::string();
+	buf[n] = '\0';
+	char* slash = strrchr(buf, '/');
+	if (!slash) return std::string();
+	*slash = '\0';
+	return std::string(buf);
+#endif
+}
+
+std::string defaultConfigPath() {
+	const char* env = getenv("LANHUB_CONFIG");
+	if (env && env[0]) return std::string(env);
+	if (fileExists("config.toml")) return std::string("config.toml");
+	std::string dir = exeDirectory();
+	if (!dir.empty()) {
+		std::string candidate = dir + "/config.toml";
+		if (fileExists(candidate)) return candidate;
+	}
+	return std::string("config.toml");
+}
+
+bool parseWindowHex(const std::string& hex, Int& out) {
+	if (hex.size() != 64) return false;
+	std::string copy = hex;
+	out.SetBase16(&copy[0]);
+	return true;
+}
+
+bool validHex64(const std::string& s) {
+	if (s.size() != 64) return false;
+	for (std::size_t i = 0; i < s.size(); ++i) {
+		char c = s[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+	}
+	return true;
+}
+
+bool validHash160Hex(const std::string& s) {
+	if (s.size() != 40) return false;
+	for (std::size_t i = 0; i < s.size(); ++i) {
+		char c = s[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+	}
+	return true;
+}
+
+
+void saveWinnerKey(const std::string& address, const std::string& key) {
+	std::string filename = "WINNER_" + address.substr(0, 8) + ".txt";
+	std::ofstream out(filename.c_str());
+	if (!out.is_open()) {
+		logMessage(DANGER, ("[lanhub] could not write " + filename).c_str());
+		return;
+	}
+	out << "Target Address: " << address << "\n\n";
+	out << "Private Key: " << key << "\n";
+	out.close();
+	logMessage(SUCCESS, ("[lanhub] private key saved to " + filename).c_str());
+}
+
+void printUsageLanHub() {
+	fprintf(stdout, "VanitySearch lanhub client\n");
+	fprintf(stdout, "  -config <file>   TOML config (default: config.toml / LANHUB_CONFIG)\n");
+	fprintf(stdout, "  -worker <name>   display name (overrides [remote] worker_name)\n");
+	fprintf(stdout, "  -gpuId <id>      GPU index (default from [remote] gpu_index or 0)\n");
+	fprintf(stdout, "  -puzzle <n>      expected puzzle number (hub value wins)\n");
+	fprintf(stdout, "  -capability <n>  keys per claim (overrides [remote] capability)\n");
+	fprintf(stdout, "  -l               list CUDA devices\n");
+}
+
+} // namespace
+
 int main(int argc, char* argv[]) {
 
 	setbuf(stdout, NULL);
 	setbuf(stderr, NULL);
 
-	// Global Init
-	Timer::Init();
+	// -l must work even without a config file.
+	for (int i = 1; i < argc; ++i) {
+		if (strcmp(argv[i], "-l") == 0) {
+			GPUEngine::PrintCudaInfo();
+			return 0;
+		}
+	}
 
-	// Init SecpK1
-	Secp256K1* secp = new Secp256K1();
-	secp->Init();
+	std::string configPath = defaultConfigPath();
+	for (int i = 1; i < argc; ++i) {
+		if (strcmp(argv[i], "-config") == 0 && i + 1 < argc) {
+			configPath = argv[++i];
+		}
+	}
 
-	int a = 1;
-	bool stop = false;
-	int searchMode = SEARCH_COMPRESSED;
-	vector<int> gpuId = { 0 };
+	std::string configError;
+	PoolConfig cfg = PoolConfig::loadFromFile(configPath, configError);
+	if (!configError.empty()) {
+		logMessage(DANGER, ("[lanhub] " + configError).c_str());
+		return 1;
+	}
+
+	int currentGpuIndex = cfg.gpuIndex;
+	vector<int> gpuId = { currentGpuIndex };
 	vector<int> gridSize;
 	vector<string> address;
-	string outputFile = "";
+	std::string outputFile;
 	uint32_t maxFound = 65536;
+	bool stop = false;
 
-	// bitcrack mod
-	BITCRACK_PARAM bitcrack, * bc;
-	bc = &bitcrack;
-	Int maxKey;
-	int currentGpuIndex = 0;
-
-	maxKey.SetBase16("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
-
-	bc->ksStart.SetInt32(1);
-	bc->ksNext.Set(&bc->ksStart);
-	bc->ksFinish.Set(&maxKey);
-
-	std::string poolConfFile = "pool.conf";
-
-	g_poolConfig = PoolConfig::loadFromFile(poolConfFile.c_str());
-
-	while (a < argc) {
-
-		if (strcmp(argv[a], "-gpu") == 0) {
-			a++;
-		}
-		else if (strcmp(argv[a], "-gpuId") == 0) {
-			if (a + 1 >= argc || argv[a + 1][0] == '-') {
-				fprintf(stderr, "-gpuId requires a value\n");
-				exit(-1);
+	for (int a = 1; a < argc; ++a) {
+		if (strcmp(argv[a], "-config") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			++a;
+		} else if (strcmp(argv[a], "-gpu") == 0) {
+			// Kept for compatibility with the old launcher scripts; GPU selection
+			// is done with -gpuId.
+		} else if (strcmp(argv[a], "-gpuId") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			++a;
+			try {
+				currentGpuIndex = std::stoi(argv[a]);
+			} catch (const std::exception&) {
+				logMessage(DANGER, "[lanhub] invalid -gpuId value");
+				return 1;
 			}
-			a++;
-			currentGpuIndex = std::stoi(argv[a]);
-			getInts("gpuId", gpuId, string(argv[a]), ',');
-			g_poolConfig.gpuIndex = currentGpuIndex;
-			a++;
-		}
-		else if (strcmp(argv[a], "-token") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-token requires a value\n");
-				exit(-1);
+			getInts("gpuId", gpuId, std::string(argv[a]), ',');
+			cfg.gpuIndex = currentGpuIndex;
+		} else if (strcmp(argv[a], "-worker") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			cfg.workerName = argv[++a];
+		} else if (strcmp(argv[a], "-puzzle") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			cfg.targetPuzzle = atoi(argv[++a]);
+		} else if (strcmp(argv[a], "-capability") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			std::uint64_t v = 0;
+			if (!PoolConfig::parseUInt64(argv[a + 1], v)) {
+				logMessage(DANGER, "[lanhub] invalid -capability value");
+				return 1;
 			}
-			a++;
-			g_poolConfig.userToken = argv[a];
-			a++;
-		}
-		else if (strcmp(argv[a], "-worker") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-worker requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.workerName = argv[a];
-			a++;
-		}
-		else if (strcmp(argv[a], "-apishare") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-apiShare requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.apiShare = true;
-			g_poolConfig.apiShareUrl = argv[a];
-			a++;
-		}
-		else if (strcmp(argv[a], "-telegramtoken") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-telegramtoken requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.telegramToken = argv[a];
-			g_poolConfig.telegramShare = true;
-			a++;
-		}
-		else if (strcmp(argv[a], "-telegramchatid") == 0) {
-			if (a + 1 >= argc) {
-				fprintf(stderr, "-telegramchatid requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.telegramChatId = argv[a];
-			g_poolConfig.telegramShare = true;
-			a++;
-		}
-		else if (strcmp(argv[a], "-puzzle") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-puzzle requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.targetPuzzle = atoi(argv[a]);
-			a++;
-		}
-		else if (strcmp(argv[a], "-customrange") == 0) {
-			if (a + 1 >= argc) {
-				fprintf(stderr, "-customrange requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.customRange = argv[a];
-			a++;
-		}
-		else if (strcmp(argv[a], "-savekey") == 0) {
-			if (a + 1 >= argc || (argv[a + 1][0] == '-' && argv[a + 1][1] != '\0')) {
-				fprintf(stderr, "-savekey requires a value\n");
-				exit(-1);
-			}
-			a++;
-			g_poolConfig.saveKeyToBtcPuzzle = argv[a];
-			a++;
-		}
-		else if (strcmp(argv[a], "-pubkey") == 0) {
-			if (a + 1 >= argc) {
-				fprintf(stderr, "-pubkey requires a value\n");
-				exit(-1);
-			}
-
-			a++;
-
-			std::string publicKeyString = argv[a];
-
-			size_t pos = 0;
-			while ((pos = publicKeyString.find('|', pos)) != std::string::npos) {
-				publicKeyString.replace(pos, 1, "\n");
-				pos++;
-			}
-
-			pos = 0;
-			while ((pos = publicKeyString.find('@', pos)) != std::string::npos) {
-				publicKeyString.replace(pos, 1, "\n");
-				pos++;
-			}
-
-			g_poolConfig.publicKeyString = publicKeyString;
-			g_poolConfig.untrustedComputer = true;
-
-			a++;
-		}
-		else if (strcmp(argv[a], "-l") == 0) {
-			GPUEngine::PrintCudaInfo();
-			exit(0);
-		}
-		else if (strcmp(argv[a], "-g") == 0) {
-			a++;
-			getInts("gridSize", gridSize, string(argv[a]), ',');
-			a++;
-		}
-		else {
-			fprintf(stderr, "Unexpected %s argument\n", argv[a]);
-			exit(-1);
+			cfg.capability = v;
+			++a;
+		} else if (strcmp(argv[a], "-g") == 0) {
+			if (a + 1 >= argc) { printUsageLanHub(); return 1; }
+			++a;
+			getInts("gridSize", gridSize, std::string(argv[a]), ',');
+		} else {
+			logMessage(DANGER, (std::string("[lanhub] unexpected argument: ") + argv[a]).c_str());
+			printUsageLanHub();
+			return 1;
 		}
 	}
 
-	// Validate configuration
-	std::string clientConfigError;
-	if (!g_poolConfig.validate(clientConfigError)) {
-		logMessage(DANGER, "[!!] btcpuzzle.info Configuration Error...\n\n");
-		logMessage(DANGER, (clientConfigError).c_str());
-		logMessage(DANGER, "\n\nVisit btcpuzzle.info website for more info");
-		exit(-1);
+	if (cfg.capability > (1ull << 41)) cfg.capability = 1ull << 41;
+	if (!cfg.validate(configError)) {
+		logMessage(DANGER, ("[lanhub] configuration error: " + configError).c_str());
+		return 1;
 	}
-
-	fprintf(stdout, "VanitySearch v" RELEASE "\n");
 
 	if (gridSize.size() == 0) {
-		for (int i = 0; i < gpuId.size(); i++) {
+		for (int i = 0; i < (int)gpuId.size(); ++i) {
 			gridSize.push_back(-1);
 			gridSize.push_back(128);
 		}
+	} else if (gridSize.size() != gpuId.size() * 2) {
+		logMessage(DANGER, "[lanhub] invalid gridSize/gpuId argument");
+		return 1;
 	}
-	else if (gridSize.size() != gpuId.size() * 2) {
-		printf("Invalid gridSize or gpuId argument, must have coherent size\n");
-		exit(-1);
-	}
+	if (gpuId.empty()) gpuId.push_back(currentGpuIndex);
 
-	// Calculate hash
-	std::string hash1 = g_poolConfig.getSelfHash();
-	std::string hash2 = std::to_string(g_poolConfig.untrustedComputer) +
-		std::to_string(g_poolConfig.apiShare) + g_poolConfig.telegramChatId +
-		g_poolConfig.telegramToken + g_poolConfig.userToken +
-		g_poolConfig.apiShareUrl + std::to_string(g_poolConfig.targetPuzzle) + hash1;
-	std::string hash3 = g_poolConfig.sha256(hash2);
-	g_poolConfig.appCodeHash = hash1;
-	g_poolConfig.securityHash = hash3;
+	// Global init
+	Timer::Init();
+	Secp256K1* secp = new Secp256K1();
+	secp->Init();
 
-	// Get GPU name
-	GPUEngine g(0, 0, currentGpuIndex, 0);
-	std::string text = g.deviceName.c_str();
-	std::regex re(R"(GPU #\d+\s+(.*?)\s+\()");
-	std::smatch match;
-	if (std::regex_search(text, match, re)) {
-		std::string gpuName = match[1].str();
-		g_poolConfig.gpuName = gpuName;
-	}
+	int searchMode = SEARCH_COMPRESSED;
+	if (cfg.checkCompressedPk && cfg.checkUncompressedPk) searchMode = SEARCH_BOTH;
+	else if (!cfg.checkCompressedPk && cfg.checkUncompressedPk) searchMode = SEARCH_UNCOMPRESSED;
 
-	int loops = 0;
-	while (true)
+	logMessage(INFO, ("[lanhub] config: " + configPath).c_str());
+
+	// Resolve the GPU name for logs (and fail early if CUDA is unusable).
 	{
+		GPUEngine g(0, 0, currentGpuIndex, 0);
+		std::string text = g.deviceName.c_str();
+		std::regex re(R"(GPU #\d+\s+(.*?)\s+\()");
+		std::smatch match;
+		if (std::regex_search(text, match, re)) cfg.gpuName = match[1].str();
+	}
 
-#ifdef _WIN32
-		system("cls");
-#else
-		system("clear");
-#endif
+	PoolClient client(cfg, secp);
 
-		logMessage(INFO, "[**] Initializing btcpuzzle.info client...");
+	std::string initError;
+	bool ready = false;
+	for (int attempt = 0; attempt < 18; ++attempt) {
+		if (client.init(initError)) {
+			ready = true;
+			break;
+		}
+		logMessage(DANGER, ("[lanhub] init failed: " + initError).c_str());
+		logMessage(INFO, "[lanhub] retrying in 5 seconds...");
+		std::this_thread::sleep_for(std::chrono::seconds(5));
+	}
+	if (!ready) {
+		logMessage(DANGER, "[lanhub] could not connect to the hub");
+		delete secp;
+		return 1;
+	}
 
-		RangeData rangeData;
-		RangeData range;
-		PoolClient client(g_poolConfig);
-		std::string filePathData;
+	LanHubStatus status = client.status();
+	if (status.solved) {
+		logMessage(SUCCESS, "[lanhub] puzzle is already solved; nothing to do");
+		delete secp;
+		return 0;
+	}
+	if (status.terminated) {
+		logMessage(DANGER, ("[lanhub] hub is terminated: " + client.lastDetail()).c_str());
+		delete secp;
+		return 0;
+	}
 
-		if (g_poolMode) {
-			// Initialize pool client
-			if (!client.init()) {
-				logMessage(DANGER, "Failed to initialize pool client");
-				client.notifyWorkerStopped();
-				return 1;
-			}
+	// The hub reports which public-key forms the puzzle address uses.  Prefer
+	// that over the config flags (which remain the fallback); pow proofs always
+	// need the compressed pipeline.
+	{
+		bool useCompressed = status.checkCompressed;
+		bool useUncompressed = status.checkUncompressed;
+		if (!useCompressed && !useUncompressed) {
+			useCompressed = cfg.checkCompressedPk;
+			useUncompressed = cfg.checkUncompressedPk;
+		}
+		if (!useCompressed && !useUncompressed) useCompressed = true;
+		searchMode = (useCompressed && useUncompressed) ? SEARCH_BOTH :
+			(useUncompressed ? SEARCH_UNCOMPRESSED : SEARCH_COMPRESSED);
+	}
 
-			if (loops == 0) {
-				client.notifyWorkerStarted();
-			}
+	std::string target = status.target;
 
-			// Get range from pool
-			logMessage(WARNING, "[**] Requesting range from btcpuzzle.info API...");
-
-			while (true) {
-				range = client.getRange(0);
-				rangeData = range;
-
-				if (!range.success) {
-					logMessage(DANGER, ("API Error: " + range.error).c_str());
-					logMessage(INFO, "Retrying in 30 seconds...");
-					std::this_thread::sleep_for(std::chrono::seconds(30));
-					continue;
+	// The proof targets are hash160 values, so route the real target through the
+	// same hash160 representation.  For a legacy/P2WPKH target this produces the
+	// same address string; it also makes mixed address types impossible.
+	std::string targetHash160Hex;
+	bool haveTargetHash = false;
+	{
+		std::string decodedHash;
+		std::string targetError;
+		if (LanHubCrypto::hash160FromAddress(target, decodedHash, targetError)) {
+			targetHash160Hex = decodedHash;
+			haveTargetHash = true;
+			std::string statusHash = PoolConfig::trim(status.hash160);
+			for (std::size_t i = 0; i < statusHash.size(); ++i) {
+				if (statusHash[i] >= 'A' && statusHash[i] <= 'F') {
+					statusHash[i] = (char)(statusHash[i] - 'A' + 'a');
 				}
+			}
+			if (validHash160Hex(statusHash) && statusHash != decodedHash) {
+				logMessage(WARNING, "[lanhub] /api/status hash160 does not match the target address; "
+					"using the target address");
+			}
+		} else {
+			logMessage(WARNING, ("[lanhub] target address cannot be mapped to hash160: " + targetError).c_str());
+			if (validHash160Hex(status.hash160)) {
+				logMessage(WARNING, "[lanhub] ignoring /api/status hash160 because the target "
+					"address type is not a pubkey hash");
+			}
+		}
+	}
+	std::string targetMatchAddr = target;
+	if (haveTargetHash) {
+		targetMatchAddr = client.proofAddressForHash160(targetHash160Hex);
+		if (targetMatchAddr.empty()) {
+			logMessage(DANGER, "[lanhub] could not build a hash160 target address");
+			haveTargetHash = false;
+			targetMatchAddr = target;
+		}
+	}
+	if (!haveTargetHash && status.powEnabled && client.authenticated()) {
+		logMessage(DANGER, "[lanhub] hub has pow enabled but the target address is not a "
+			"pubkey-hash target (P2PKH/P2WPKH); refusing to run a proof loop that can never verify");
+		delete secp;
+		return 1;
+	}
+
+	int exitCode = 0;
+	std::map<long long, int> chunkFailures;
+
+	// A narrow window near the end of the keyspace can be impossible for this
+	// GPU/thread configuration to scan exhaustively.  Releasing it lets another
+	// worker take it, but if the hub keeps handing the same chunk back we must
+	// stop instead of spinning forever.
+	auto noteChunkFailure = [&](long long chunkId, const std::string& why) -> bool {
+		int& count = chunkFailures[chunkId];
+		++count;
+		if (count >= 3) {
+			logMessage(DANGER, ("[lanhub] chunk " + std::to_string(chunkId) + " failed " +
+				std::to_string(count) + " times (" + why + "); stopping").c_str());
+			exitCode = 1;
+			return true;
+		}
+		return false;
+	};
+
+	while (true) {
+
+		LanHubClaim claim;
+		std::string claimError;
+		if (!client.claim(claim, claimError)) {
+			logMessage(DANGER, ("[lanhub] claim failed: " + claimError).c_str());
+			std::this_thread::sleep_for(std::chrono::seconds(5));
+			continue;
+		}
+		if (!claimError.empty()) {
+			logMessage(WARNING, ("[lanhub] claim: " + claimError).c_str());
+		}
+
+		if (claim.terminated) {
+			logMessage(DANGER, ("[lanhub] hub terminated all clients: " + claim.detail).c_str());
+			break;
+		}
+		if (claim.solved || client.solved()) {
+			logMessage(SUCCESS, "[lanhub] puzzle was solved by another worker; stopping");
+			break;
+		}
+		if (claim.granted <= 0 || claim.chunks.empty()) {
+			LanHubStatus st;
+			std::string stError;
+			if (client.fetchStatus(st, stError)) {
+				if (st.solved) {
+					logMessage(SUCCESS, "[lanhub] puzzle solved; stopping");
+					break;
+				}
+				if (st.terminated) {
+					logMessage(DANGER, ("[lanhub] hub terminated: " + client.lastDetail()).c_str());
+					break;
+				}
+				if (st.totalChunks > 0 && st.completedChunks >= st.totalChunks) {
+					logMessage(SUCCESS, "[lanhub] all chunks finished; stopping");
+					break;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::seconds(2));
+			continue;
+		}
+
+		LanHubChunk chunk = claim.chunks[0];
+		if (chunk.id <= 0 || !validHex64(chunk.currentHex) || !validHex64(chunk.endHex)) {
+			logMessage(DANGER, "[lanhub] malformed chunk in claim response");
+			if (chunk.id > 0) {
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+			}
+			continue;
+		}
+
+		Int ksStart;
+		Int ksFinish;
+		if (!parseWindowHex(chunk.currentHex, ksStart) || !parseWindowHex(chunk.endHex, ksFinish) ||
+			ksFinish.IsLowerOrEqual(&ksStart)) {
+			logMessage(DANGER, "[lanhub] invalid chunk window");
+			LanHubReply rel;
+			std::string relError;
+			client.releaseChunk(chunk.id, rel, relError);
+			continue;
+		}
+
+		if (chunk.hasTask) {
+			if (chunk.task.xHex != chunk.currentHex || chunk.task.yHex != chunk.endHex) {
+				logMessage(DANGER, "[lanhub] pow task window does not match the chunk; releasing");
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+				continue;
+			}
+		}
+
+		// Build the address list: the real puzzle target plus one synthetic
+		// P2PKH address per pow proof hash160.  VanitySearch compares hash160
+		// values internally, so this reuses the existing scanning core as-is.
+		address.clear();
+		if (chunk.hasTask && !haveTargetHash) {
+			logMessage(DANGER, "[lanhub] pow window needs a hash160-compatible target; releasing");
+			LanHubReply rel;
+			std::string relError;
+			client.releaseChunk(chunk.id, rel, relError);
+			continue;
+		}
+		address.push_back(haveTargetHash ? targetMatchAddr : target);
+		for (std::size_t i = 0; i < chunk.task.proofHash160s.size(); ++i) {
+			std::string proofAddr = client.proofAddressForHash160(chunk.task.proofHash160s[i]);
+			if (proofAddr.empty()) {
+				logMessage(DANGER, "[lanhub] invalid proof hash160 in pow task");
+				address.clear();
 				break;
 			}
-
-			// Mask the hex for untrusted computers
-			std::string maskedHex = range.hex;
-			if (maskedHex.length() >= 2 && g_poolConfig.untrustedComputer) {
-				maskedHex[1] = '_';
-				maskedHex[maskedHex.length() - 1] = '_';
-			}
-
-			std::string displayHex = maskedHex;
-			std::replace(displayHex.begin(), displayHex.end(), '_', '*');
-
-			printf("========================================\n");
-			printf("[*] Range (HEX): %s\n", displayHex.c_str());
-			printf("[*] Target Address: %s\n", range.targetAddress.c_str());
-			printf("[*] Range Start: %s\n", range.rangeStart.c_str());
-			printf("[*] Range End: %s\n", range.rangeEnd.c_str());
-			printf("[*] Proof addresses: %lu + 1\n", range.proofOfWorkAddresses.size());
-			printf("========================================\n");
-
-			// Set keyspace using your existing format
-			getKeySpace(range.hex + range.rangeStart + ":+" + range.rangeEnd, bc, maxKey);
-			bc->ksNext.Set(&bc->ksStart);
-
-			// Create ranges directory if not exists
-			struct stat st = { 0 };
-			if (stat("ranges", &st) == -1) {
-#ifdef _WIN32
-				_mkdir("ranges");
-#else
-				mkdir("ranges", 0755);
-#endif
-			}
-
-			// Create file with proof addresses
-			std::string filePath = "ranges/btcpuzzle_" + maskedHex + ".txt";
-			filePathData = filePath;
-
-			std::ofstream out(filePath);
-			if (!out.is_open()) {
-				printf("File could not be created: %s\n", filePath.c_str());
-				client.notifyWorkerStopped();
-				return 1;
-			}
-
-			// Write all proof addresses to file
-			for (const auto& addr : range.proofOfWorkAddresses) {
-				out << addr << "\n";
-			}
-
-			// Add target address to file
-			out << range.targetAddress << "\n";
-
-			out.close();
-			logMessage(SUCCESS, ("[++] Address file created: " + filePath).c_str());
-			logMessage(SUCCESS, ("[++] Total addresses in file: " + std::to_string(range.proofOfWorkAddresses.size() + 1) + "\n").c_str());
-
-			// Parse the address file
-			parseFile(filePath, address);
-
-			// Delete the file for security
-			if (g_poolConfig.untrustedComputer) {
-				std::remove(filePath.c_str());
-			}
+			address.push_back(proofAddr);
+		}
+		if (address.empty()) {
+			if (noteChunkFailure(chunk.id, "invalid proof hash160")) break;
+			LanHubReply rel;
+			std::string relError;
+			client.releaseChunk(chunk.id, rel, relError);
+			continue;
 		}
 
-		// Check keyspace
-		checkKeySpace(bc, maxKey);
-		if (!g_poolConfig.untrustedComputer) {
-			fprintf(stdout, "[keyspace] start=%s\n", bc->ksStart.GetBase16().c_str());
-			fprintf(stdout, "[keyspace]   end=%s\n", bc->ksFinish.GetBase16().c_str());
-		}
-		fflush(stdout);
+		BITCRACK_PARAM bitcrack;
+		BITCRACK_PARAM* bc = &bitcrack;
+		bc->ksStart.Set(&ksStart);
+		bc->ksNext.Set(&ksStart);
+		bc->ksFinish.Set(&ksFinish);
 
-		// Create VanitySearch instance
-		VanitySearch* v = new VanitySearch(secp, address, searchMode, stop,
+		// The core exits on malformed keyspaces; check here so a bad claim never
+		// kills the process.
+		Int maxKey;
+		maxKey.SetBase16("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364140");
+		if (bc->ksStart.IsGreater(&maxKey) || bc->ksFinish.IsGreater(&maxKey) ||
+			bc->ksFinish.IsLowerOrEqual(&bc->ksStart)) {
+			logMessage(DANGER, "[lanhub] chunk window is outside the secp256k1 range");
+			LanHubReply rel;
+			std::string relError;
+			client.releaseChunk(chunk.id, rel, relError);
+			continue;
+		}
+
+		printf("========================================\n");
+		printf("[*] Chunk              => %lld\n", chunk.id);
+		printf("[*] Window             => [%s, %s)\n", chunk.currentHex.c_str(), chunk.endHex.c_str());
+		printf("[*] Target             => %s\n", target.c_str());
+		printf("[*] Target hash160     => %s%s\n", targetHash160Hex.c_str(),
+			haveTargetHash ? "" : " (not hash160-compatible)");
+		printf("[*] PoW proofs         => %lu\n", (unsigned long)chunk.task.proofHash160s.size());
+		printf("========================================\n");
+
+		client.beginChunk(chunk);
+
+		// lanhub proof targets are hash160(compressed pubkey).  If the operator
+		// configured an uncompressed-only search we still need the compressed
+		// pipeline for the proof keys, so widen the mode for pow chunks.
+		int chunkSearchMode = searchMode;
+		if (chunk.hasTask && chunkSearchMode == SEARCH_UNCOMPRESSED) chunkSearchMode = SEARCH_BOTH;
+
+		VanitySearch* v = new VanitySearch(secp, address, chunkSearchMode, stop,
 			outputFile, maxFound, bc);
 
-		// IMPORTANT: Set callback BEFORE calling Search()
-		if (g_poolMode) {
+		std::atomic<bool> winSubmitted(false);
+		std::atomic<bool> winFailed(false);
+		v->setKeyFoundCallback([&](std::string addr, std::string key) {
+			client.onKeyFound(addr, key);
 
-			// Start pinging the pool to keep the worker active
-			client.startPing(rangeData.hex);
-
-			v->setKeyFoundCallback([&](std::string addr, std::string key) {
-				// Pad the key to 64 hex characters
-				while (key.length() < 64) {
-					key = "0" + key;
-				}
-
-				client.onKeyFound(addr, key);
-
-				// Check if it's the target address
-				if (addr == rangeData.targetAddress) {
+			if (addr == targetMatchAddr) {
+				if (!winSubmitted.exchange(true)) {
 					printf("\n*** TARGET KEY FOUND! ***\n");
-					printf("Address: %s\n", addr.c_str());
+					printf("Address: %s\n", target.c_str());
+					saveWinnerKey(target, key);
+					logToFile(cfg.gpuIndex, "*** TARGET KEY FOUND! *** " + target +
+						" (private key saved locally)");
 
-					// Notify user when target key is found
-					client.notifyTargetFound(addr, key);
-
-					// Clear ranges folder for security
-					if (g_poolConfig.untrustedComputer) {
-#ifdef _WIN32
-						system("rmdir /s /q ranges");
-#else
-						system("rm -rf ranges");
-#endif
+					LanHubReply winReply;
+					std::string winError;
+					bool delivered = false;
+					for (int attempt = 0; attempt < 5; ++attempt) {
+						if (client.submitWin(chunk.id, key, winReply, winError)) {
+							delivered = true;
+							break;
+						}
+						logMessage(DANGER, ("[lanhub] win report failed: " + winError +
+							"; retrying in 2s").c_str());
+						std::this_thread::sleep_for(std::chrono::seconds(2));
 					}
-
-					// Save key to file
-					std::string filename = "WINNER_" + addr.substr(0, 8) + ".txt";
-					std::ofstream outFile(filename);
-
-					if (outFile.is_open()) {
-						outFile << "Target Address: " << addr << "\n";
-
-						outFile << "\n";
-
-						if (g_poolConfig.untrustedComputer) {
-							std::string encryptedKey = client.encryptData(key);
-							outFile << "Private Key: " << encryptedKey << "\n";
-							logToFile(g_poolConfig.gpuIndex, "*** TARGET KEY FOUND! *** " + addr + " --- Private Key: " + encryptedKey);
-						}
-						else {
-							outFile << "Private Key: " << key << "\n";
-							logToFile(g_poolConfig.gpuIndex, "*** TARGET KEY FOUND! *** " + addr + " --- Private Key: " + key);
-						}
-
-						// Add encryption info if applicable
-						if (g_poolConfig.untrustedComputer) {
-							outFile << "NOTE: This key will be encrypted before sending.\n";
-							outFile << "You'll need your private key to decrypt it.\n";
-						}
-
-						outFile.close();
-						printf("Saved to: %s\n", filename.c_str());
+					if (!delivered) {
+						winFailed.store(true);
+						logMessage(DANGER, "[lanhub] cannot report the win; the found key is saved locally");
+					} else if (winReply.httpStatus == 200) {
+						logMessage(SUCCESS, "[lanhub] win accepted by the hub");
+					} else if (winReply.httpStatus == 409) {
+						logMessage(WARNING, "[lanhub] another worker already solved the puzzle; key was still sent");
+					} else if (winReply.httpStatus == 404) {
+						logMessage(WARNING, "[lanhub] win lease was lost; external win was also rejected");
+					} else {
+						winFailed.store(true);
+						logMessage(DANGER, ("[lanhub] win report HTTP " +
+							std::to_string(winReply.httpStatus) + ": " + winReply.detail).c_str());
 					}
-
-					printf("*************************\n\n");
-
 				}
-				});
-		}
+			}
+		});
 
-		// Start search
 		v->Search(gpuId, gridSize);
-
-		if (g_poolMode) {
-			// Check if all proof keys were found
-			if (client.hasAllProofKeys(rangeData)) {
-				logMessage(SUCCESS, "[SUCCESS] All proof keys found!");
-
-				// Get proof keys
-				auto proofKeys = client.getProofKeys(rangeData);
-
-				printf("[**] Submitting range with %lu proof keys...\n", proofKeys.size());
-
-				// Submit to pool with retry
-				bool submitted = false;
-				int submitAttempt = 0;
-
-				while (!submitted) {
-					submitAttempt++;
-
-					if (client.submitRange(rangeData.hex, proofKeys)) {
-						client.notifyRangeScanned(rangeData.hex);
-						logMessage(SUCCESS, "[SUCCESS] Range submitted successfully");
-						submitted = true;
-					}
-					else {
-						logMessage(DANGER, ("Submit failed (attempt " + std::to_string(submitAttempt) + "), retrying in 10 seconds...").c_str());
-
-						// Save proof keys to file as backup
-						std::string errorFile = "FLAG_ERROR_" + rangeData.hex + ".txt";
-						std::ofstream errOut(errorFile);
-						if (errOut.is_open()) {
-							errOut << "Range: " << rangeData.hex << "\n";
-							errOut << "Target: " << rangeData.targetAddress << "\n";
-							errOut << "Proof Keys (" << proofKeys.size() << "):\n";
-							for (size_t i = 0; i < proofKeys.size(); i++) {
-								errOut << proofKeys[i] << "\n";
-							}
-							errOut.close();
-							logMessage(INFO, ("Proof keys saved to: " + errorFile).c_str());
-						}
-
-						std::this_thread::sleep_for(std::chrono::seconds(10));
-					}
-				}
-			}
-			else {
-				logMessage(DANGER, "[CRITICAL] Not all proof keys found!");
-				logMessage(DANGER, ("Expected: " + std::to_string(rangeData.proofOfWorkAddresses.size()) +
-					", Found: " + std::to_string(client.getProofKeys(rangeData).size())).c_str());
-
-				// Save what we found
-				auto foundKeys = client.getProofKeys(rangeData);
-				std::string errorFile = "FLAG_INCOMPLETE_" + rangeData.hex + ".txt";
-				std::ofstream errOut(errorFile);
-				if (errOut.is_open()) {
-					errOut << "Range: " << rangeData.hex << "\n";
-					errOut << "Target: " << rangeData.targetAddress << "\n";
-					errOut << "Expected proof keys: " << rangeData.proofOfWorkAddresses.size() << "\n";
-					errOut << "Found proof keys: " << foundKeys.size() << "\n\n";
-
-					errOut << "Expected addresses:\n";
-					for (const auto& addr : rangeData.proofOfWorkAddresses) {
-						errOut << addr << "\n";
-					}
-
-					errOut << "\nFound keys:\n";
-					for (const auto& key : foundKeys) {
-						errOut << key << "\n";
-					}
-
-					errOut.close();
-					logMessage(INFO, ("Incomplete data saved to: " + errorFile).c_str());
-				}
-
-				logMessage(DANGER, "Application stopped - incomplete proof keys");
-				client.notifyWorkerStopped();
-
-				delete v;
-				return 1;  // Exit program
-			}
-
-			// Clean up
-			client.reset();
-			loops++;
-
-			// Delete temp file
-			remove(filePathData.c_str());
-		}
-
+		client.endChunk();
 		delete v;
 
-		std::this_thread::sleep_for(std::chrono::seconds(2));
+		if (winFailed.load()) {
+			logMessage(DANGER, "[lanhub] stopping: target key found but the hub did not accept the win report");
+			exitCode = 1;
+			break;
+		}
+		if (client.winReported()) {
+			logMessage(SUCCESS, "[lanhub] puzzle solved on this worker");
+			break;
+		}
+		if (client.winLost()) {
+			logMessage(WARNING, ("[lanhub] win was not accepted (already solved or lease lost); "
+				"the private key was kept locally. " + client.lastDetail()).c_str());
+			break;
+		}
+		if (client.terminated()) {
+			logMessage(DANGER, ("[lanhub] hub terminated: " + client.lastDetail()).c_str());
+			break;
+		}
+		if (client.solved()) {
+			logMessage(SUCCESS, "[lanhub] puzzle solved elsewhere; stopping");
+			break;
+		}
+		if (client.leaseLost()) {
+			logMessage(WARNING, "[lanhub] lease was lost; claiming a new window");
+			continue;
+		}
+
+		if (chunk.hasTask) {
+			if (!client.hasAllProofKeys()) {
+				logMessage(DANGER, ("[lanhub] pow proof keys incomplete: found " +
+					std::to_string(client.proofKeyCount()) + " / " +
+					std::to_string(chunk.task.proofHash160s.size()) + "; releasing window").c_str());
+				if (noteChunkFailure(chunk.id, "pow proofs incomplete")) break;
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+				continue;
+			}
+
+			std::string digestError;
+			std::string digest = client.buildProofDigest(digestError);
+			if (digest.empty()) {
+				logMessage(DANGER, ("[lanhub] cannot build pow digest: " + digestError).c_str());
+				if (noteChunkFailure(chunk.id, "pow digest build failed")) break;
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+				continue;
+			}
+
+			LanHubReply powReply;
+			bool submitted = false;
+			std::string powError;
+			for (int attempt = 0; attempt < 3; ++attempt) {
+				if (client.submitPow(chunk, digest, powReply, powError)) {
+					submitted = true;
+					break;
+				}
+				// Only digest mismatches are retryable with the same task; a
+				// transport error is retried a few times, then we give up and
+				// release (the hub cancels the task, no partial credit).
+				logMessage(DANGER, ("[lanhub] pow submit failed: " + powError).c_str());
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+			}
+
+			if (submitted && powReply.httpStatus == 200) {
+				logMessage(SUCCESS, ("[lanhub] pow verified, keys_scanned=" +
+					std::to_string(powReply.keysScanned)).c_str());
+			} else if (submitted && powReply.httpStatus == 400) {
+				logMessage(DANGER, "[lanhub] pow digest rejected (window was not fully scanned); releasing");
+				if (noteChunkFailure(chunk.id, "pow digest rejected")) break;
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+			} else if (submitted && (powReply.httpStatus == 404 || powReply.httpStatus == 409)) {
+				logMessage(WARNING, "[lanhub] pow task/lease no longer valid; claiming again");
+			} else {
+				logMessage(DANGER, "[lanhub] giving up on this window; releasing");
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+			}
+		} else {
+			LanHubReply doneReply;
+			bool done = false;
+			std::string doneError;
+			for (int attempt = 0; attempt < 3; ++attempt) {
+				if (client.doneChunk(chunk.id, doneReply, doneError)) {
+					done = true;
+					break;
+				}
+				logMessage(DANGER, ("[lanhub] done failed: " + doneError).c_str());
+				std::this_thread::sleep_for(std::chrono::seconds(2));
+			}
+			if (!done || (doneReply.httpStatus != 200 && doneReply.httpStatus != 404)) {
+				logMessage(DANGER, "[lanhub] done failed; releasing window");
+				LanHubReply rel;
+				std::string relError;
+				client.releaseChunk(chunk.id, rel, relError);
+			}
+		}
+
+		std::this_thread::sleep_for(std::chrono::seconds(1));
 	}
 
-	return 0;
+	delete secp;
+	return exitCode;
 }

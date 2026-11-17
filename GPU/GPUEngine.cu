@@ -442,11 +442,20 @@ void GPUEngine::PrintCudaInfo() {
 
 		cudaDeviceProp deviceProp;
 		cudaGetDeviceProperties(&deviceProp, i);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+		// CUDA 13 removed cudaDeviceProp::computeMode; the compute mode is only
+		// cosmetic in the device listing, so skip it on newer toolkits.
+		fprintf(stdout, "GPU #%d %s (%dx%d cores) (Cap %d.%d) (%.1f MB)\n",
+			i, deviceProp.name, deviceProp.multiProcessorCount,
+			_ConvertSMVer2Cores(deviceProp.major, deviceProp.minor),
+			deviceProp.major, deviceProp.minor, (double)deviceProp.totalGlobalMem / 1048576.0);
+#else
 		fprintf(stdout, "GPU #%d %s (%dx%d cores) (Cap %d.%d) (%.1f MB) (%s)\n",
 			i, deviceProp.name, deviceProp.multiProcessorCount,
 			_ConvertSMVer2Cores(deviceProp.major, deviceProp.minor),
 			deviceProp.major, deviceProp.minor, (double)deviceProp.totalGlobalMem / 1048576.0,
 			sComputeMode[deviceProp.computeMode]);
+#endif
 	}
 }
 

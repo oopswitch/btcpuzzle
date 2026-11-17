@@ -363,3 +363,15 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 /ranges
+
+# lanhub client local artifacts
+build/
+config.toml
+poolclient.log
+WINNER_*.txt
+FLAG_*.txt
+tests/vectors.json
+
+# Python test cache
+__pycache__/
+*.pyc

@@ -1,0 +1,74 @@
+# btcpuzzle lanhub client configuration (TOML subset).
+#
+# The client looks for the config in this order:
+#   1. -config <path>
+#   2. LANHUB_CONFIG environment variable
+#   3. ./config.toml
+#   4. config.toml next to the executable
+#
+# Every key is optional except [remote] uri.  Command-line values override this
+# file.  Unknown sections (the luckfind rotation/mode knobs) are ignored.
+
+mode = "remote"   # ignored by btcpuzzle; kept so one file can serve luckfind too
+
+# ── hub connection ──────────────────────────────────────────────────────────
+[remote]
+uri = "http://192.168.18.69:42069"
+
+# Display name shown on the hub dashboard (1..128 chars).
+# Default: "vanity-" + hostname.
+worker_name = ""
+
+# Keys per claim.  The hub splits its worklist into windows of this width; one
+# claim is scanned to completion before the next claim.  2^40 ≈ 1.1T keys.
+# lanhub caps this at 2^41.  You can also write powers of two as "2^40".
+capability = 1099511627776
+
+# Lease refresh interval.  Must be well below the hub's reclaim timeout (120s).
+heartbeat_seconds = 30
+
+# Optional GPU index (same as -gpuId).
+# gpu_index = 0
+
+# Optional puzzle number check.  The hub's /api/status value wins; this is only
+# used to warn when the hub is serving a different puzzle.
+# puzzle = 71
+
+# Endpoint paths are configurable (they are not compiled in).  Defaults match
+# the lanhub API documented in refs/docs/remote-api.md.
+# status_path    = "/api/status"
+# auth_path      = "/api/auth"
+# claim_path     = "/api/chunks/claim"
+# heartbeat_path = "/api/chunks/{id}/heartbeat"
+# done_path      = "/api/chunks/{id}/done"
+# pow_path       = "/api/pow"
+# win_path       = "/api/win"
+# release_path   = "/api/chunks/{id}/release"
+# health_path    = "/api/health"
+
+# ── client identity (Nostr) ────────────────────────────────────────────────
+# The client private key may be written as nsec1... or 64-hex secret_key.
+# The public key may be npub1... or 64-hex; if present it must match the key
+# derived from the private key (a mismatch aborts startup).
+#
+# The hub public key is a pin: auth proves the hub owns it, and all business
+# POSTs are encrypted to it with the v2 static ECDH channel.  If it is omitted
+# the client trusts the key returned by the first auth (TOFU) and says so.
+#
+# Alternatively point identity_file at a lanhub identity.json (the same file
+# the Python worker / luckfind use).  Inline keys above take precedence.  If
+# neither inline keys nor identity.json are present the client runs the
+# anonymous nickname track; pow tasks are only mounted for registered pubkeys.
+[identity]
+# nsec = "nsec1..."
+# npub = "npub1..."
+# hub_npub = "npub1..."
+# hub_pubkey = "64-hex"        # same pin, hex form
+# hub_npub_sha256 = "..."      # optional stronger pin (sha256 of the hub npub)
+# identity_file = "identity.json"
+
+# ── puzzle address flags ────────────────────────────────────────────────────
+# lanhub pow proofs are always hash160(compressed pubkey); keep compressed on.
+[btc]
+check_compressed_pk = true
+check_uncompressed_pk = false

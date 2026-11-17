@@ -1,214 +1,206 @@
-# Official Client for [btcpuzzle.info](https://btcpuzzle.info)
+# btcpuzzle — lanhub pool client
 
-Created for btcpuzzle.info by [ilkerccom](https://github.com/ilkerccom), a bitcoin puzzle platform. Visit Btcpuzzle.info for a user guide. You can find all the necessary explanations on the website.
+Modified version of [VanitySearch](https://github.com/JeanLucPons/VanitySearch) by
+Jean-Luc PONS. The scanning core (GPU/CPU key search, endomorphism, address
+matching, keyspace handling) is unchanged. Only the pool communication layer was
+replaced: the client no longer talks to `api.btcpuzzle.info`, it speaks the
+**lanhub** protocol described in [`refs/docs/remote-api.md`](refs/docs/remote-api.md)
+and implements lanhub's **pow mode** (`POST /api/pow`, six proof hash160s per
+window).
 
-Guide => [How to use on btcpuzzle.info](https://btcpuzzle.info/how-to-join-pool)
+Pool client mode originally created by ilkerccom for btcpuzzle.info.
 
-API Documention => [btcpuzzle.info API Documentation](https://btcpuzzle.info/api-documentation)
-
-
-# VanitySearch with Pool Mode
-A version support custom range scanning and multi address scanning.
-
-This is a modified version of VanitySearch by [JeanLucPons](https://github.com/JeanLucPons/VanitySearch/).
-
-Performance optimization completed by [aaelick](https://github.com/aaelick). **Only one GPU per instance.**
-
-Pool client mode created by [ilkerccom](https://github.com/ilkerccom) for btcpuzzle.info
-
-# Build
-## Windows
-
-- Intall CUDA SDK and open VanitySearch.sln in Visual C++ 2017.
-- You may need to reset your *Windows SDK version* in project properties.
-- In Build->Configuration Manager, select the *Release* configuration.
-
-- Note: The current relase has been compiled with CUDA SDK 10.0, if you have a different release of the CUDA SDK, you may need to update CUDA SDK paths in VanitySearch.vcxproj using a text editor. The current nvcc option are set up to architecture starting at 3.0 capability, for older hardware, add the desired compute capabilities to the list in GPUEngine.cu properties, CUDA C/C++, Device, Code Generation.
-
-## Linux
-- Edit the makefile and set up the appropriate CUDA SDK and compiler paths for nvcc.
-    ```
-    ccap=86
-    
-    ...
-    
-    CXX        = g++-9
-    CUDA       = /usr/local/cuda-11.8
-    CXXCUDA    = /usr/bin/g++-9
-    ```
-
- - Build:
-    ```
-    $ make all
-    ```
-- **Attention!!! You need to use g++-9 or a lower version to compile, otherwise the program will not run properly.**
-
-
-# Docker Build
-
-```openssl rand -hex 32```
-
-- Build the image:
-    ```
-    $ docker build --build-arg BUILD_HASH="a3f1c9d7e2b8..." -t btcpuzzle .
-    ```
-- Run the container:
-    ```
-    $ docker run --gpus all -e USERTOKEN="Qq...RR" -e PUBKEY="-----BEGIN PUBLIC KEY-----|MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCwnK0l5Q1MSmx7kMjTywoQSQKc|NkYtdvUsb98zXgYacWz+hluStI21TtPzXcb9svDQR8a9h5jphVtG67h2m2txObET|2mtz8cIpk3+qkPThKRWVRlrR20o5OY2h3ovuzbUwJH2EjLc82yMj1dWfLVP47iXw|a2O/GKXLyRl37yUarwIDAQAB|-----END PUBLIC KEY-----" btcpuzzle
-    ```
-
-# Arguments
-
-Example: ```./btcpuzzle -puzzle 71 ...```
+## What the client does
 
 ```
--puzzle => Target puzzle number. Example: 71
-
--token => Your user token from btcpuzzle.info
-
--worker => Worker name (leave empty for auto-generated)
-
--apishare => Enable API share (Custom webhook) Example; http://example.com/webhook
-
--pubkey => Your RSA public key. Example: "-----BEGIN....". !Replace lines with | and wrap the key in double quotes.
-
--telegramtoken => Your Telegram bot token. Example: 123456789:ABCdefGhIJKlmNoPQRsTUVwXyZ
-
--telegramchatid => Your Telegram chat ID. Example: -123456789
-
--savekey => Save the encrypted key to btcpuzzle.info account. (RSA public key required)
-
+POST /api/auth                  register the client npub, learn the hub pubkey
+GET  /api/status                target address, puzzle number, solved / pow state
+POST /api/chunks/claim          claim one window [current_hex, end_hex)
+       ... scan the window with the VanitySearch core ...
+POST /api/chunks/{id}/heartbeat keep the lease alive (30s default)
+POST /api/pow                   submit SHA256(ascending 32B proof keys)
+POST /api/win                   report a real target hit (with its private key)
+POST /api/chunks/{id}/release   give the window back if it cannot be finished
 ```
 
-# Default Settings
+* Endpoints, the hub URL, capability, heartbeat interval and the client/hub
+  Nostr keys are read from a TOML config file — nothing is compiled in.
+* Once auth succeeds every business `POST` is sealed with lanhub's **v2 static
+  ECDH envelope** (AES-256-GCM). `GET /api/status` stays plaintext, as documented.
+* The six pow proof `hash160`s are fed to the existing address engine as
+  synthetic P2PKH addresses. The engine already compares hash160 values, so the
+  scanning core is reused without changes. On success the client sorts the six
+  private keys as 32-byte big-endian values, concatenates them and sends
+  `SHA256(concat)` — exactly what `POST /api/pow` verifies.
+* If the hub reports `pow_enabled=false`, or a claimed window has no `task`
+  (anonymous track / too-narrow window), the client falls back to
+  `POST /api/chunks/{id}/done`.
 
-Update the ```pool.conf``` file.
+## Build
 
+### Windows (Visual Studio)
+
+Open `VanitySearch.sln` (or `VanitySearch.vcxproj`) and build `Release|x64`.
+The project needs CUDA + the MSVC toolset. It was verified with CUDA 13.3 and
+the VS 2026 build tools (`v145`); the project uses `$(DefaultPlatformToolset)`,
+so the toolset follows your installation.
+
+The CUDA MSBuild integration is imported from
+`$(CUDA_PATH)\extras\visual_studio_integration\MSBuildExtensions\CUDA 13.3.props`.
+For a different toolkit, override the version, e.g.:
+
+```powershell
+msbuild VanitySearch.vcxproj /p:Configuration=Release /p:Platform=x64 /p:CudaMSBuildVersion=12.6
 ```
 
-# Client Pool Configuration
-# https://btcpuzzle.info
+Adjust the `<CodeGeneration>` list in the project if your CUDA version does not
+know `sm_120` (remove it; CUDA 12.8+ is recommended for RTX 50-series cards).
 
-# Required: Your user token from btcpuzzle.info
-user_token=
+There are **no third-party runtime libraries**: HTTP uses WinHTTP and crypto
+uses the repo's secp256k1 code plus Windows BCrypt, so no curl/OpenSSL/vcpkg
+install is required on Windows.
 
-# Worker name (leave empty for auto-generated)
-worker_name=
+### Linux / Docker
 
-# Target puzzle
-target_puzzle=71
+`make gpu=1 all` still works; on POSIX the transport uses libcurl and the crypto
+uses OpenSSL (both are already linked by the Makefile):
 
-# GPU Settings
-gpu_index=0
-
-# Security
-untrusted_computer=false
-public_key=
-
-# Telegram Notifications
-telegram_share=false
-telegram_token=
-telegram_chat_id=
-
-# API Share (Custom webhook)
-api_share=false
-api_share_url=
-
-# Save key to btcpuzzle.info account
-# public_key => required
-save_key=false
-
-# Other Settings
-custom_range=none
-
+```sh
+sudo apt install build-essential g++-9 libcurl4-openssl-dev libssl-dev
+make gpu=1 all
 ```
 
-# About "save_key"
+A Docker image is included:
 
-This feature is designed primarily for beginner users who want a simple way to avoid losing a found key.
-
-When enabled, you must provide a valid RSA Public Key in the public_key field. The client will encrypt any found private key using your public key before sending it to btcpuzzle.info.
-
-The encrypted key will then be stored in your btcpuzzle.info account and can be viewed later on the "Found Keys" page.
-
-Only your RSA Private Key can decrypt this data. btcpuzzle.info administrators do not have access to your private key and cannot decrypt the stored value.
-
----
-
-**[IMPORTANT-1]: While the stored key itself is encrypted and cannot be decrypted by btcpuzzle.info, pool operations require tracking range assignments, scan progress, and worker activity. Users who require the highest possible level of privacy should use api_share or Telegram sharing instead of save_key, as these methods allow encrypted results to be delivered directly to the user without being stored on btcpuzzle.info servers.**
-
-For most users, save_key provides a convenient and secure backup mechanism. Advanced users who prefer maximum privacy should use their own notification or delivery method.
-
----
-
-**[IMPORTANT-2]**: The pool operator cannot decrypt RSA-encrypted keys. However, a malicious operator may be able to review the ranges previously scanned by a user and estimate the area in which the key was found, then rescan that area for their own benefit.
-
-For this reason, you should carefully consider whether to use the `save_key` feature. While I have no intention of doing this, I believe it is important to be transparent about potential risks and how the system works. Users who require the highest level of privacy are encouraged to use the `api_share` feature instead.
-
-
-# Untrusted Computer and RSA Encryption
-
-If you enter an RSA Public Key in the "pubkey" field, the "untrusted_computer" value will automatically be set to true. When a key is found, it will be encrypted using this public key and sent to you as a notification. Notifications can be delivered via the API or Telegram, depending on your configuration.
-
-To decrypt the value, make sure you have the corresponding private key for the public key you provided. Only this private key can be used to decrypt the encrypted data.
-
-You can generate these keys anywhere you prefer. Be sure to securely store both your public and private keys. The client will use the public key, and the private key must never be shared with anyone.
-
-To ensure everything is working correctly, test these settings using puzzle 38 and verify that you can successfully decrypt the value.
-
-# local.props example
-
-```xml
-<?xml version="1.0" encoding="utf-8"?>
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <PropertyGroup>
-    <BuildHash>b3587c5764588b61f1980e03adef95bc0509bd119ae099c19d0f0e73471e1b8a</BuildHash>
-  </PropertyGroup>
-  <ItemDefinitionGroup>
-    <ClCompile>
-      <PreprocessorDefinitions>BUILD_HASH="$(BuildHash)";%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-  </ItemDefinitionGroup>
-</Project>
+```sh
+docker build -t btcpuzzle-lanhub .
+docker run --gpus all \
+  -e LANHUB_URI=http://192.168.18.69:42069 \
+  -e LANHUB_NSEC="nsec1..." \
+  -e LANHUB_HUB_NPUB="npub1..." \
+  btcpuzzle-lanhub
 ```
 
-# RSA Example Keys
+The container writes `/app/config.toml` from those environment variables (the
+file is mode 600) and starts one client per visible GPU. You can also mount a
+prepared `config.toml`/`identity.json` instead.
 
-RSA Generator and Decryption => https://emn178.github.io/online-tools/rsa/decrypt/
+## Configure
 
-Example Private Key
-```
------BEGIN PRIVATE KEY-----
-MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAJmRjqctxB/Y5QYq
-Tapk7fh1aGFyE8J7iG0O6ZQMujf5lx5k8GsXIoF4vuS6/62n6yHnHvwCEu4sZmMF
-2hXRHOiymqsNdp23rarI0mlrv5qO0TQdEmZ6mKztAC6tfkdw/jOzOTOrZjS7bX3C
-G3Cb9YN0Tenl+7C43DPxaRxCVez3AgMBAAECgYEAhEL01c945uTq+1Bb67FZs2+L
-IsIZeprieOsrCTOc/rCcErVkyxb1xQS1hFH5+xpwTJa9/NXcb/0VgZt8pOWhOv1X
-JKdQi960afjsOulHEw4fKktvbnTcJDpnKiSwG5vtKxH8f17hm3zgwLVZQggiFiGC
-LQWiygl9s7wJh/sTQ0ECQQDvbff/ARMdrjuRor5qogzxi8fKqLRw1h3GTI6+0bAQ
-huI7jMphcrHH5uD7Soyi7kVextH9CynIbZMuZ05CWCLpAkEApDJeado7hka6m22f
-jMyDDONYpPNY8Sp9MoPIOeFUEf+7RlRc1AZLt1R6rbLeV6yF2u2VYUaFZVbt21kD
-Objk3wJAQBN7Eii0d/YABSq7sQfrVN1mu6rIl4YF8+LbNOAjMVkXxH4aT1gFkg0M
-2tOJrbT8pa+p1QGezf/dKscE36Z8uQJAAh34I6tBqziMPWbLcNhONENWKEJO+kUO
-+jDCyyRBnj3K31xFGiK+pS18q3Kr9TtvOmRn0apEHAtj47khFoRwxwJAIpeEHGzS
-dh1lMhUv4VPXlf2/TORZYpDpPEDJ6oN0O3d5jqsCBxBoXS/qkcGL+ExsBihdUoju
-DGZ9adIJB8aINg==
------END PRIVATE KEY-----
+Copy [`config.example.toml`](config.example.toml) to `config.toml` next to the
+binary (or pass `-config`). Minimally:
 
+```toml
+[remote]
+uri = "http://192.168.18.69:42069"
+
+[identity]
+nsec = "nsec1..."          # client private key (or secret_key = "64-hex")
+hub_npub = "npub1..."      # hub public key pin (or hub_pubkey = "64-hex")
 ```
 
-Example Public Key
-```
------BEGIN PUBLIC KEY-----
-MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCZkY6nLcQf2OUGKk2qZO34dWhh
-chPCe4htDumUDLo3+ZceZPBrFyKBeL7kuv+tp+sh5x78AhLuLGZjBdoV0Rzospqr
-DXadt62qyNJpa7+ajtE0HRJmepis7QAurX5HcP4zszkzq2Y0u219whtwm/WDdE3p
-5fuwuNwz8WkcQlXs9wIDAQAB
------END PUBLIC KEY-----
+`identity_file = "identity.json"` is also supported (same schema as the Python
+worker / luckfind); if the file is present it enables the auth track, matching
+lanhub's "identity.json present ⇒ auth" convention. Inline `[identity]` keys win
+over the file.
+
+### Main keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `[remote] uri` | required | hub base URL |
+| `[remote] worker_name` | `vanity-<hostname>` | dashboard display name |
+| `[remote] capability` | `2^40` (1099511627776) | keys per claim; hub splits windows to this width, capped at 2^41 |
+| `[remote] heartbeat_seconds` | `30` | lease refresh interval |
+| `[remote] gpu_index` | `0` | GPU index (same as `-gpuId`) |
+| `[identity] nsec` / `secret_key` | — | client private key (`nsec1…` or 64-hex) |
+| `[identity] npub` / `pubkey` | derived | optional consistency check |
+| `[identity] hub_npub` / `hub_pubkey` | TOFU | hub public key pin |
+| `[identity] hub_npub_sha256` | — | optional sha256(npub) pin |
+| `[identity] identity_file` | `identity.json` | fallback identity file |
+| `[btc] check_compressed_pk` | `true` | keep true: pow proofs are compressed-pubkey hash160s |
+| `[btc] check_uncompressed_pk` | `false` | also compare uncompressed hashes |
+
+Every endpoint path can be overridden under `[remote]`
+(`status_path`, `auth_path`, `claim_path`, `heartbeat_path`, `done_path`,
+`pow_path`, `win_path`, `release_path`, `health_path`). Path templates accept
+`{id}` for the chunk id.
+
+## Run
+
+```sh
+# config.toml is discovered in the current directory or next to the binary
+./VanitySearch.exe
+
+# explicit config / GPU / display name
+./VanitySearch.exe -config config.toml -gpuId 0 -worker pc-1
+
+# overrides
+./VanitySearch.exe -capability 274877906944 -puzzle 71
 ```
 
-Replace lines with ```|``` . Alternatively, you can also use the ```@``` symbol.
+Other flags: `-l` lists CUDA devices, `-g` sets the CUDA grid size. The
+btcpuzzle.info flags (`-token`, `-pubkey`, `-apishare`, telegram, `-savekey`,
+`-customrange`) no longer exist; notifications and the btcpuzzle.info account
+integration were tied to that service.
 
+## Behaviour notes
+
+* **Window = one scan.** A claim is scanned from `current_hex` to `end_hex`
+  (exclusive) and then reported with `POST /api/pow` (or `done`). A pow window
+  is all-or-nothing: if any proof key is missing the client releases the window
+  instead of claiming partial credit. `release` cancels the task and the hub
+  hands the window to the next worker.
+* **Target hits** are reported immediately from the key-found callback with
+  `POST /api/win` (private key included on the auth track), and the key is also
+  written locally to `WINNER_<address-prefix>.txt`. If the lease was reclaimed
+  in the meantime, the client retries through lanhub's external-win path
+  (`private_key` without `chunk_id`), so the key still reaches the hub.
+* **Target representation:** a P2PKH or P2WPKH target is reduced to its hash160
+  and re-encoded as P2PKH, because the pow proof targets are P2PKH-shaped
+  hash160s and the scanning core compares hash160 values. P2SH/taproot targets
+  cannot be expressed this way; with pow enabled the client refuses to start
+  rather than loop on windows it can never prove.
+* **Global termination / solved broadcasts** are honoured from `claim`,
+  `heartbeat`, `pow`, `win` and `/api/status`; the client stops cleanly.
+* **Heartbeats** send only `worker_id`. With an active pow task the hub freezes
+  the window anyway, so there is no progress to report and nothing to park.
+* `poolclient.log` in the working directory contains the protocol log.
+
+## Tests
+
+The repo includes a self-contained mock hub that mirrors the reference
+implementation byte for byte. The tests need `coincurve` and `cryptography`
+(the same primitives the Python worker uses):
+
+```sh
+pip install coincurve cryptography
 ```
--pubkey "-----BEGIN PUBLIC KEY-----|MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCZkY6nLcQf2OUGKk2qZO34dWhh|chPCe4htDumUDLo3+ZceZPBrFyKBeL7kuv+tp+sh5x78AhLuLGZjBdoV0Rzospqr|DXadt62qyNJpa7+ajtE0HRJmepis7QAurX5HcP4zszkzq2Y0u219whtwm/WDdE3p|5fuwuNwz8WkcQlXs9wIDAQAB|-----END PUBLIC KEY-----"
+
+```powershell
+python tests\gen_vectors.py                          # crypto vectors
+powershell -ExecutionPolicy Bypass -File tests\build_test.ps1
+build\test_lanhub.exe tests\vectors.json             # crypto/json/config checks
+python tests\gen_vectors.py --check build\v2_from_cpp.json
+
+powershell -ExecutionPolicy Bypass -File tests\build_protocol_test.ps1
+python tests\run_mock_test.py                        # auth/claim/heartbeat/pow/win
+
+# full GPU scan + pow against the mock (2^32-key window, ~1s on a 5070 Ti)
+python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 0x100000000
+
+# full GPU scan + real target hit + POST /api/win (known test key in the window)
+python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 0x100000000 --known-target
 ```
+
+The mock verifies the submitted digest, the v2 envelopes and the endpoint flow.
+The crypto vectors are generated from the same `coincurve`/`cryptography`
+primitives the Python worker uses, and the C++-produced envelope is decrypted by
+the Python reference in `--check`.
+
+## Security
+
+The client private key (`nsec`) is read from the config/identity file and only
+kept in memory. The hub public key pin makes auth reject a substituted hub; when
+the pin is omitted the first auth is trusted (TOFU) and the client logs it.
+Found keys are written locally before being reported.
