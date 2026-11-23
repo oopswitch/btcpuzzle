@@ -166,6 +166,40 @@ int main(int argc, char** argv) {
 		check(cfg.validate(validateError), "config validates", validateError);
 	}
 
+	// A config.toml shared with luckfind may set the top-level gpu_rotate_keys
+	// rotation budget instead of [remote] capability.  It becomes the
+	// capability fallback; an explicit capability still wins over it.
+	{
+		std::string cfgPath = "build/test_config_rotate.toml";
+		std::ofstream outFile(cfgPath.c_str());
+		outFile << "mode = \"remote\"\n"
+			<< "gpu_rotate_keys = 549755813888\n"
+			<< "[remote]\n"
+			<< "uri = \"http://127.0.0.1:42069\"\n"
+			<< "worker_name = \"rotate-worker\"\n";
+		outFile.close();
+
+		std::string cfgError;
+		PoolConfig cfg = PoolConfig::loadFromFile(cfgPath, cfgError);
+		check(cfgError.empty(), "rotate config loads", cfgError);
+		check(cfg.capability == (1ull << 39), "gpu_rotate_keys becomes capability",
+			std::to_string(cfg.capability));
+
+		outFile.open(cfgPath.c_str());
+		outFile << "gpu_rotate_keys = 549755813888\n"
+			<< "[remote]\n"
+			<< "uri = \"http://127.0.0.1:42069\"\n"
+			<< "capability = 2^40\n";
+		outFile.close();
+
+		cfgError.clear();
+		PoolConfig explicitCfg = PoolConfig::loadFromFile(cfgPath, cfgError);
+		check(cfgError.empty(), "rotate config with capability loads", cfgError);
+		check(explicitCfg.capability == (1ull << 40),
+			"[remote] capability wins over gpu_rotate_keys",
+			std::to_string(explicitCfg.capability));
+	}
+
 	delete secp;
 
 	if (gFailures == 0) {

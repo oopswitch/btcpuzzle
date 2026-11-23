@@ -231,13 +231,40 @@ PoolConfig PoolConfig::loadFromFile(const std::string& path, std::string& error)
 	if (cfg.workerName.empty()) cfg.workerName = "vanity-" + sanitizeWorkerName(hostname());
 
 	std::map<std::string, std::string>::const_iterator it;
+	bool capabilitySet = false;
 	if ((it = values.find("remote.capability")) != values.end()) {
 		std::uint64_t v = 0;
-		if (parseUInt64(it->second, v)) cfg.capability = v;
+		if (parseUInt64(it->second, v)) {
+			cfg.capability = v;
+			capabilitySet = true;
+		}
 	}
 	if ((it = values.find("remote.capability_bits")) != values.end()) {
 		std::uint64_t bits = 0;
-		if (parseUInt64(it->second, bits) && bits > 0 && bits <= 63) cfg.capability = 1ull << bits;
+		if (parseUInt64(it->second, bits) && bits > 0 && bits <= 63) {
+			cfg.capability = 1ull << bits;
+			capabilitySet = true;
+		}
+	}
+	// luckfind compatibility: a config.toml shared with luckfind may carry its
+	// per-claim GPU rotation budget instead of [remote] capability.  Use it as
+	// the capability when no explicit capability/capability_bits was given; an
+	// explicit [remote] capability always wins.  0 means "no rotation" in
+	// luckfind, so it is ignored here (the default capability stays in force).
+	if (!capabilitySet) {
+		const char* rotateKeys[] = {
+			".gpu_rotate_keys", "gpu_rotate_keys",
+			"rotation.gpu_rotate_keys", "remote.gpu_rotate_keys"
+		};
+		for (std::size_t i = 0; i < sizeof(rotateKeys) / sizeof(rotateKeys[0]); ++i) {
+			it = values.find(rotateKeys[i]);
+			if (it == values.end()) continue;
+			std::uint64_t v = 0;
+			if (parseUInt64(it->second, v) && v > 0) {
+				cfg.capability = v;
+				break;
+			}
+		}
 	}
 	if (cfg.capability > kMaxCapability) cfg.capability = kMaxCapability;
 

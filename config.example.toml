@@ -7,7 +7,10 @@
 #   4. config.toml next to the executable
 #
 # Every key is optional except [remote] uri.  Command-line values override this
-# file.  Unknown sections (the luckfind rotation/mode knobs) are ignored.
+# file.  The one exception to "unknown keys are ignored": a top-level
+# gpu_rotate_keys (luckfind's per-claim GPU budget) is used as the capability
+# when [remote] capability/capability_bits is not set, so one config.toml can
+# serve both tools.
 
 mode = "remote"   # ignored by btcpuzzle; kept so one file can serve luckfind too
 
@@ -22,6 +25,8 @@ worker_name = ""
 # Keys per claim.  The hub splits its worklist into windows of this width; one
 # claim is scanned to completion before the next claim.  2^40 ≈ 1.1T keys.
 # lanhub caps this at 2^41.  You can also write powers of two as "2^40".
+# When this key (and capability_bits) is absent, a top-level gpu_rotate_keys
+# from a shared luckfind config is used instead; explicit capability wins.
 capability = 1099511627776
 
 # Opt into lanhub's per-claim pow mode.  Requires the auth track (client

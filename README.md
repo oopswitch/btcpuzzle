@@ -121,7 +121,7 @@ over the file.
 |---|---|---|
 | `[remote] uri` | required | hub base URL |
 | `[remote] worker_name` | `vanity-<hostname>` | dashboard display name |
-| `[remote] capability` | `2^40` (1099511627776) | keys per claim; hub splits windows to this width, capped at 2^41 |
+| `[remote] capability` | `2^40` (1099511627776) | keys per claim; hub splits windows to this width, capped at 2^41. When absent, a top-level `gpu_rotate_keys` (luckfind's rotation budget) is used instead |
 | `[remote] pow` | `true` | opt into per-claim pow (`"pow": true`) on the auth track; set false for plain done |
 | `[remote] heartbeat_seconds` | `30` | lease refresh interval |
 | `[remote] gpu_index` | `0` | GPU index (same as `-gpuId`) |
