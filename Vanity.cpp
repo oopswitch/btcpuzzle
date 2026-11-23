@@ -47,6 +47,8 @@ VanitySearch::VanitySearch(Secp256K1* secp, vector<std::string>& inputAddresses,
 	this->maxFound = maxFound;	
 	this->searchType = -1;
 	this->bc = bc;	
+	this->endOfSearch = false;
+	this->stopRequested = false;
 	
 	addresses.clear();
 
@@ -565,7 +567,18 @@ void VanitySearch::output(string addr, string pAddr, string pAddrHex, std::strin
 #endif
 }
 
+void VanitySearch::requestStop() {
+	// Order matters: the sticky flag first, so Search() cannot clear the
+	// request between setting endOfSearch and reading stopRequested.
+	stopRequested.store(true);
+	endOfSearch.store(true);
+}
+
 void VanitySearch::updateFound() {
+
+	// A stop request wins over the "all addresses found" bookkeeping; clearing
+	// endOfSearch here would resurrect a search the operator just aborted.
+	if (stopRequested.load()) return;
 
 	// Check if all addresses has been found
 	// Needed only if stopWhenFound is asked
@@ -1057,7 +1070,10 @@ void VanitySearch::Search(std::vector<int> gpuId, std::vector<int> gridSize) {
 
 	double t0;
 	double t1;
-	endOfSearch = false;
+	endOfSearch.store(false);
+	// Do not swallow a stop request that arrived before the search started
+	// (Ctrl+C between the claim and this call).
+	if (stopRequested.load()) endOfSearch.store(true);
 	numGPUs = ((int)gpuId.size());
 	nbFoundKey = 0;
 

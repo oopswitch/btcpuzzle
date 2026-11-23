@@ -179,7 +179,14 @@ integration were tied to that service.
   a reliable live position). A pow chunk sends `proofs_done` on the periodic
   heartbeat and immediately on each new proof; the hub freezes the window, so
   there is nothing to park.
-* `poolclient.log` in the working directory contains the protocol log.
+* **Ctrl+C / SIGINT** stops the GPU scan, stops the heartbeat and then
+  `POST`s `release` for the chunk in flight, so the hub gets the window back
+  immediately (and cancels its pow task) instead of waiting for the lease TTL.
+  The client exits with code 130 once the release round-trip finished; a second
+  Ctrl+C quits immediately without waiting. On Windows the same handler covers
+  Ctrl+Break, so a supervisor can stop a client without killing it.
+* `poolclient.log` in the working directory contains the protocol log, including
+  the `chunk <id> released (...)` line written by the shutdown path.
 
 ## Tests
 
@@ -208,6 +215,9 @@ python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 209726
 
 # full GPU scan + real target hit + POST /api/win (known test key in the window)
 python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 0x100000000 --known-target
+
+# interrupted client must release its chunk (drives the real Ctrl+C handler)
+python tests\run_interrupt_test.py --exe x64\Release\VanitySearch.exe
 ```
 
 The mock verifies the submitted digest, the v2 envelopes and the endpoint flow.

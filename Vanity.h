@@ -21,6 +21,7 @@
 #include <string>
 #include <functional>
 #include <vector>
+#include <atomic>
 #include "SECP256k1.h"
 #include "GPU/GPUEngine.h"
 #ifdef WIN64
@@ -92,6 +93,12 @@ public:
 		bool stop, std::string outputFile, uint32_t maxFound, BITCRACK_PARAM* bc);
 
 	void Search(std::vector<int> gpuId, std::vector<int> gridSize);
+
+	// Aborts the running (or the next) Search() from any thread.  Used by the
+	// Ctrl+C handler so a shutdown does not have to wait for the chunk to be
+	// scanned to the end before the client can release the lease.
+	void requestStop();
+
 	void FindKeyGPU(TH_PARAM* p);
 	void setKeyFoundCallback(KeyFoundCallback cb) {
 		keyCallback = cb;
@@ -136,7 +143,10 @@ private:
 	int searchType;
 	int searchMode;
 	bool stopWhenFound;
-	bool endOfSearch;
+	std::atomic<bool> endOfSearch;
+	// Sticky: set by requestStop() and never cleared by Search(), so a Ctrl+C
+	// that lands just before Search() starts still aborts that window.
+	std::atomic<bool> stopRequested;
 	int numGPUs;
 	int nbFoundKey;
 	uint32_t nbAddress;

@@ -39,10 +39,12 @@
 #include <map>
 #include <cstdlib>
 #include <cstdio>
+#include <csignal>
 #include "Pool/Logger.h"
 
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #include <sys/stat.h>
@@ -55,6 +57,76 @@ class VanitySearch;
 #define RELEASE "2.0 lanhub pool client"
 
 using namespace std;
+
+// ---------------------------------------------------------------------------
+// Ctrl+C / shutdown
+//
+// The lease of the chunk being scanned is only given back by
+// done()/release()/win(); an abrupt exit therefore leaves the window leased
+// until the hub's TTL expires and, on the pow track, keeps its task active.
+// The handler below only raises a flag: the scan loop stops the GPU threads,
+// releases the chunk and exits.  A second Ctrl+C exits immediately.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const int EXIT_INTERRUPTED = 130;
+
+std::atomic<bool> gShutdownRequested(false);
+std::atomic<VanitySearch*> gActiveSearch(NULL);
+
+bool shutdownRequested() {
+	return gShutdownRequested.load();
+}
+
+// Sleeps in short slices and gives up early when Ctrl+C arrives, so the retry
+// and backoff paths do not delay the release by seconds.
+bool sleepUnlessShutdown(int totalMs) {
+	for (int waited = 0; waited < totalMs; waited += 100) {
+		if (shutdownRequested()) return false;
+		int slice = (totalMs - waited < 100) ? (totalMs - waited) : 100;
+		std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+	}
+	return !shutdownRequested();
+}
+
+void noteShutdown(const char* how) {
+	if (gShutdownRequested.exchange(true)) {
+		// Second Ctrl+C: do not wait for the release round-trip.
+		std::_Exit(EXIT_INTERRUPTED);
+	}
+	if (VanitySearch* v = gActiveSearch.load()) v->requestStop();
+	logMessage(WARNING, (std::string("[lanhub] ") + how + ": stopping the scan and releasing "
+		"the current chunk (Ctrl+C again to quit immediately)").c_str());
+}
+
+#ifdef _WIN32
+BOOL WINAPI consoleCtrlHandler(DWORD type) {
+	if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
+		noteShutdown(type == CTRL_C_EVENT ? "Ctrl+C" : "Ctrl+Break");
+		return TRUE;
+	}
+	return FALSE;
+}
+#else
+// Signal context: atomics only, no logging.
+extern "C" void posixInterruptHandler(int sig) {
+	(void)sig;
+	if (gShutdownRequested.exchange(true)) std::_Exit(EXIT_INTERRUPTED);
+	if (VanitySearch* v = gActiveSearch.load()) v->requestStop();
+}
+#endif
+
+void installShutdownHandlers() {
+#ifdef _WIN32
+	SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#else
+	std::signal(SIGINT, posixInterruptHandler);
+	std::signal(SIGTERM, posixInterruptHandler);
+#endif
+}
+
+} // namespace
 
 #ifdef WITH_GPU
 if (gpuId.size() > 0) {
@@ -562,6 +634,8 @@ int main(int argc, char* argv[]) {
 	setbuf(stdout, NULL);
 	setbuf(stderr, NULL);
 
+	installShutdownHandlers();
+
 	// -l must work even without a config file.
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "-l") == 0) {
@@ -675,6 +749,32 @@ int main(int argc, char* argv[]) {
 
 	PoolClient client(cfg, secp);
 
+	// Give a claimed window back to the hub instead of letting the lease expire.
+	// release() also cancels the active pow task, so a re-claim starts clean.
+	auto releaseChunkOnShutdown = [&](long long chunkId, const char* why) {
+		LanHubReply rel;
+		std::string relError;
+		if (!client.releaseChunk(chunkId, rel, relError)) {
+			logMessage(DANGER, ("[lanhub] chunk " + std::to_string(chunkId) + " release failed (" +
+				why + "): " + relError + "; the hub will reclaim it when the lease expires").c_str());
+			logToFile(cfg.gpuIndex, "chunk " + std::to_string(chunkId) +
+				" release failed (" + why + "): " + relError);
+			return;
+		}
+		if (rel.httpStatus == 200) {
+			logMessage(SUCCESS, ("[lanhub] chunk " + std::to_string(chunkId) + " released (" +
+				why + ")").c_str());
+			logToFile(cfg.gpuIndex, "chunk " + std::to_string(chunkId) +
+				" released (" + why + ")");
+		} else {
+			logMessage(WARNING, ("[lanhub] chunk " + std::to_string(chunkId) +
+				" was not released (HTTP " + std::to_string(rel.httpStatus) + "): " +
+				rel.detail).c_str());
+			logToFile(cfg.gpuIndex, "chunk " + std::to_string(chunkId) + " release HTTP " +
+				std::to_string(rel.httpStatus) + ": " + rel.detail);
+		}
+	};
+
 	std::string initError;
 	bool ready = false;
 	for (int attempt = 0; attempt < 18; ++attempt) {
@@ -683,13 +783,18 @@ int main(int argc, char* argv[]) {
 			break;
 		}
 		logMessage(DANGER, ("[lanhub] init failed: " + initError).c_str());
+		if (shutdownRequested()) break;
 		logMessage(INFO, "[lanhub] retrying in 5 seconds...");
-		std::this_thread::sleep_for(std::chrono::seconds(5));
+		if (!sleepUnlessShutdown(5000)) break;
 	}
 	if (!ready) {
-		logMessage(DANGER, "[lanhub] could not connect to the hub");
+		if (shutdownRequested()) {
+			logMessage(INFO, "[lanhub] interrupted before the first claim; nothing to release");
+		} else {
+			logMessage(DANGER, "[lanhub] could not connect to the hub");
+		}
 		delete secp;
-		return 1;
+		return shutdownRequested() ? EXIT_INTERRUPTED : 1;
 	}
 
 	LanHubStatus status = client.status();
@@ -787,15 +892,28 @@ int main(int argc, char* argv[]) {
 
 	while (true) {
 
+		if (shutdownRequested()) break;
+
 		LanHubClaim claim;
 		std::string claimError;
 		if (!client.claim(claim, claimError)) {
 			logMessage(DANGER, ("[lanhub] claim failed: " + claimError).c_str());
-			std::this_thread::sleep_for(std::chrono::seconds(5));
+			if (!sleepUnlessShutdown(5000)) break;
 			continue;
 		}
 		if (!claimError.empty()) {
 			logMessage(WARNING, ("[lanhub] claim: " + claimError).c_str());
+		}
+
+		if (shutdownRequested()) {
+			// The claim has already handed us a lease; give it back before exiting
+			// instead of leaving it to the hub's TTL.
+			for (std::size_t i = 0; i < claim.chunks.size(); ++i) {
+				if (claim.chunks[i].id > 0) {
+					releaseChunkOnShutdown(claim.chunks[i].id, "interrupted after claim");
+				}
+			}
+			break;
 		}
 
 		if (claim.terminated) {
@@ -823,7 +941,7 @@ int main(int argc, char* argv[]) {
 					break;
 				}
 			}
-			std::this_thread::sleep_for(std::chrono::seconds(2));
+			if (!sleepUnlessShutdown(2000)) break;
 			continue;
 		}
 
@@ -916,6 +1034,11 @@ int main(int argc, char* argv[]) {
 		printf("[*] PoW proofs         => %lu\n", (unsigned long)chunk.task.proofHash160s.size());
 		printf("========================================\n");
 
+		if (shutdownRequested()) {
+			releaseChunkOnShutdown(chunk.id, "interrupted before the scan");
+			break;
+		}
+
 		client.beginChunk(chunk);
 
 		// lanhub proof targets are hash160(compressed pubkey).  If the operator
@@ -926,6 +1049,12 @@ int main(int argc, char* argv[]) {
 
 		VanitySearch* v = new VanitySearch(secp, address, chunkSearchMode, stop,
 			outputFile, maxFound, bc);
+
+		// Register before the scan starts: a Ctrl+C that lands between the check
+		// above and Search() must abort this window instead of scanning it to the
+		// end first.
+		gActiveSearch.store(v);
+		if (shutdownRequested()) v->requestStop();
 
 		std::atomic<bool> winSubmitted(false);
 		std::atomic<bool> winFailed(false);
@@ -971,8 +1100,21 @@ int main(int argc, char* argv[]) {
 		});
 
 		v->Search(gpuId, gridSize);
+		gActiveSearch.store(NULL);
 		client.endChunk();
 		delete v;
+
+		if (shutdownRequested()) {
+			// Ctrl+C stopped the scan; give the window back instead of leaving the
+			// hub waiting for the lease TTL.  A reported win already terminated the
+			// chunk on the hub, so there is nothing left to release.
+			if (client.winReported() || client.winLost()) {
+				logMessage(INFO, "[lanhub] interrupted after the win report; chunk is already finalized");
+			} else {
+				releaseChunkOnShutdown(chunk.id, "interrupted during the scan");
+			}
+			break;
+		}
 
 		if (winFailed.load()) {
 			logMessage(DANGER, "[lanhub] stopping: target key found but the hub did not accept the win report");
@@ -1076,7 +1218,12 @@ int main(int argc, char* argv[]) {
 			}
 		}
 
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		if (!sleepUnlessShutdown(1000)) break;
+	}
+
+	if (shutdownRequested()) {
+		logMessage(INFO, "[lanhub] shutdown complete");
+		exitCode = EXIT_INTERRUPTED;
 	}
 
 	delete secp;
