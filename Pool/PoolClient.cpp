@@ -121,7 +121,7 @@ PoolClient::PoolClient(const PoolConfig& cfg, Secp256K1* secp)
 	: cfg_(cfg), secp_(secp), crypto_(NULL), authMode_(false), expectedProofs_(0),
 	solved_(false), terminated_(false), leaseLost_(false), winReported_(false),
 	winLost_(false), heartbeatRunning_(false), heartbeatChunkId_(0),
-	heartbeatSeconds_(cfg.heartbeatSeconds) {
+	currentChunkHasTask_(false), heartbeatSeconds_(cfg.heartbeatSeconds) {
 	crypto_ = new LanHubCrypto(secp_);
 	if (heartbeatSeconds_ < 5) heartbeatSeconds_ = 30;
 	if (heartbeatSeconds_ > 600) heartbeatSeconds_ = 600;
@@ -161,10 +161,14 @@ bool PoolClient::init(std::string& error) {
 
 	if (!authMode_) {
 		logMessage(WARNING, "[lanhub] no client identity configured: running the anonymous nickname track.");
-		logMessage(WARNING, "[lanhub] pow tasks are only mounted for registered pubkeys; this run will use done().");
-	}
-	if (!st.powEnabled) {
-		logMessage(WARNING, "[lanhub] hub reports pow_enabled=false; falling back to done() after each window.");
+		logMessage(WARNING, "[lanhub] pow is only available on the auth track; this run will use done().");
+	} else if (!cfg_.powOptIn) {
+		logMessage(WARNING, "[lanhub] pow disabled by config ([remote] pow=false); this run will use done().");
+	} else if (!st.powEnabled) {
+		logMessage(WARNING, "[lanhub] hub pow emergency gate is off (pow_enabled=false); "
+			"pow claims will degrade to done().");
+	} else {
+		logMessage(INFO, "[lanhub] pow opt-in enabled: claims request pow=true.");
 	}
 
 	std::cout << "========================================" << std::endl;
@@ -478,7 +482,7 @@ bool PoolClient::fetchStatus(LanHubStatus& out, std::string& error) {
 	st.solved = meta.boolOr("solved", false);
 	st.checkCompressed = meta.boolOr("check_compressed_pk", true);
 	st.checkUncompressed = meta.boolOr("check_uncompressed_pk", false);
-	st.powEnabled = doc.boolOr("pow_enabled", false);
+	st.powEnabled = doc.boolOr("pow_enabled", true);
 	st.terminated = doc.boolOr("terminated", false);
 	st.code = doc.stringOr("code");
 	st.detail = doc.stringOr("detail");
@@ -502,7 +506,12 @@ bool PoolClient::claim(LanHubClaim& claim, std::string& error) {
 	std::ostringstream body;
 	body << "{\"worker_id\":" << jsonQuote(wireId_)
 		<< ",\"count\":1"
-		<< ",\"capability\":" << (unsigned long long)cfg_.capability << "}";
+		<< ",\"capability\":" << (unsigned long long)cfg_.capability;
+	// Phase 2 is per-claim opt-in: the hub only attaches a pow task when the
+	// client asks for it, and only for registered pubkeys (anonymous + pow
+	// would be rejected with 400, so anonymous claims never ask).
+	if (authMode_ && cfg_.powOptIn) body << ",\"pow\":true";
+	body << "}";
 
 	long httpStatus = 0;
 	JsonValue doc;
@@ -584,6 +593,7 @@ void PoolClient::beginChunk(const LanHubChunk& chunk) {
 	winReported_.store(false);
 
 	heartbeatChunkId_.store(chunk.id);
+	currentChunkHasTask_.store(chunk.hasTask);
 	heartbeatRunning_.store(true);
 	heartbeatThread_ = std::thread(&PoolClient::heartbeatLoop, this);
 
@@ -594,6 +604,7 @@ void PoolClient::beginChunk(const LanHubChunk& chunk) {
 
 void PoolClient::endChunk() {
 	stopHeartbeat();
+	currentChunkHasTask_.store(false);
 }
 
 void PoolClient::startHeartbeat(long long chunkId) {
@@ -624,7 +635,7 @@ void PoolClient::heartbeatLoop() {
 		elapsed = 0;
 
 		std::string error;
-		if (!heartbeatOnce(error)) {
+		if (!heartbeatOnce(error, currentChunkHasTask_.load())) {
 			logToFile(cfg_.gpuIndex, "heartbeat failed: " + error);
 		}
 		if (leaseLost_.load() || solved_.load() || terminated_.load()) {
@@ -635,15 +646,21 @@ void PoolClient::heartbeatLoop() {
 }
 
 bool PoolClient::heartbeatNow(std::string& error) {
-	return heartbeatOnce(error);
+	return heartbeatOnce(error, currentChunkHasTask_.load());
 }
 
-bool PoolClient::heartbeatOnce(std::string& error) {
+bool PoolClient::heartbeatOnce(std::string& error, bool withProofs) {
 	long long chunkId = heartbeatChunkId_.load();
 	if (chunkId <= 0) return true;
 
 	std::ostringstream body;
-	body << "{\"worker_id\":" << jsonQuote(wireId_) << "}";
+	body << "{\"worker_id\":" << jsonQuote(wireId_);
+	if (withProofs) {
+		// UI-only progress: hub caches this per chunk and exposes it as
+		// status chunks[].pow.done.  It is not verified and grants no credit.
+		body << ",\"proofs_done\":" << (long long)proofKeyCount();
+	}
+	body << "}";
 
 	long httpStatus = 0;
 	JsonValue doc;
@@ -795,17 +812,29 @@ void PoolClient::onKeyFound(const std::string& address, const std::string& priva
 		logToFile(cfg_.gpuIndex, "key-found callback: invalid private key for address " + address);
 		return;
 	}
+
+	// Only a *new* proof hit triggers the immediate progress heartbeat; the GPU
+	// can report the same address more than once (endomorphism/symmetry paths).
+	bool newProof = false;
+	std::string proofHash;
 	{
 		std::lock_guard<std::mutex> lock(foundMutex_);
+		bool existed = foundKeys_.find(address) != foundKeys_.end();
 		foundKeys_[address] = key;
-	}
-	if (!proofAddrToHash_.empty()) {
-		// Only log proof hits; the target hit is reported by main.cpp.
-		std::lock_guard<std::mutex> lock(foundMutex_);
-		std::map<std::string, std::string>::const_iterator it = proofAddrToHash_.find(address);
-		if (it != proofAddrToHash_.end()) {
-			logToFile(cfg_.gpuIndex, "pow proof key found: hash160=" + it->second);
+		if (!existed) {
+			std::map<std::string, std::string>::const_iterator it = proofAddrToHash_.find(address);
+			if (it != proofAddrToHash_.end()) {
+				newProof = true;
+				proofHash = it->second;
+			}
 		}
+	}
+	if (!newProof) return;
+
+	logToFile(cfg_.gpuIndex, "pow proof key found: hash160=" + proofHash);
+	std::string heartbeatError;
+	if (!heartbeatOnce(heartbeatError, true)) {
+		logToFile(cfg_.gpuIndex, "pow proof heartbeat failed: " + heartbeatError);
 	}
 }
 

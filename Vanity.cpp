@@ -784,11 +784,18 @@ void VanitySearch::getGPUStartingKeys(Int& tRangeStart, Int& tRangeEnd, int grou
 
 	Int tRangeDiffGlobal(tRangeDiffPerThread);
 
-	// this only needed if total threads not power of 2
-	//tRangeDiffPerThread.Add(&numThreads);
-
+	// The GPU scan advances every thread in STEP_SIZE batches and stops when
+	// thread 0 reaches the per-thread range end.  A plain floor(D/N) leaves the
+	// last D mod N keys uncovered (and the CPU-group split can leave gaps), which
+	// matters for lanhub pow: its y-1 sentinel proof sits exactly in that tail.
+	// Use ceil(D/N)+1 so each thread's last batch overlaps its neighbour and the
+	// union covers [start, end) with a small safety margin.
+	Int numThreadsMinusOne;
+	numThreadsMinusOne.SetInt32(numThreadsGPU - 1);
+	tRangeDiffPerThread.Add(&numThreadsMinusOne);
 	tRangeDiffPerThread.Div(&numThreads);
-	
+	tRangeDiffPerThread.AddOne();
+
 	firstGPUThreadLastPrivateKey.Set(&tRangeStart);
 	firstGPUThreadLastPrivateKey.Add(&tRangeDiffPerThread);
 
@@ -886,10 +893,14 @@ void VanitySearch::getGPUStartingKeysMT(Int& tRangeStart, Int& tRangeEnd, int gr
 
 	Int tRangeDiffGlobal(&tRangeDiffPerGPUThread);
 
-	// this only needed if total GPU threads not power of 2
-	//tRangeDiffPerThread.Add(&numThreads);
-
+	// Same ceil(D/N)+1 reasoning as getGPUStartingKeys(): the extra overlap is
+	// what guarantees the final y-1 key (and the CPU-group boundaries) are
+	// actually scanned.
+	Int tNumThreadsGPUMinusOne;
+	tNumThreadsGPUMinusOne.SetInt32(numThreadsGPU - 1);
+	tRangeDiffPerGPUThread.Add(&tNumThreadsGPUMinusOne);
 	tRangeDiffPerGPUThread.Div(&tNumThreadsGPU);
+	tRangeDiffPerGPUThread.AddOne();
 
 	firstGPUThreadLastPrivateKey.Set(&tRangeStart);
 	firstGPUThreadLastPrivateKey.Add(&tRangeDiffPerGPUThread);	

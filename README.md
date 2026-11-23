@@ -16,8 +16,10 @@ Pool client mode originally created by ilkerccom for btcpuzzle.info.
 POST /api/auth                  register the client npub, learn the hub pubkey
 GET  /api/status                target address, puzzle number, solved / pow state
 POST /api/chunks/claim          claim one window [current_hex, end_hex)
+                                (auth track: "pow": true when [remote] pow=true)
        ... scan the window with the VanitySearch core ...
-POST /api/chunks/{id}/heartbeat keep the lease alive (30s default)
+POST /api/chunks/{id}/heartbeat keep the lease alive (30s default); a pow
+                                window also sends proofs_done after each proof
 POST /api/pow                   submit SHA256(ascending 32B proof keys)
 POST /api/win                   report a real target hit (with its private key)
 POST /api/chunks/{id}/release   give the window back if it cannot be finished
@@ -32,9 +34,18 @@ POST /api/chunks/{id}/release   give the window back if it cannot be finished
   scanning core is reused without changes. On success the client sorts the six
   private keys as 32-byte big-endian values, concatenates them and sends
   `SHA256(concat)` — exactly what `POST /api/pow` verifies.
-* If the hub reports `pow_enabled=false`, or a claimed window has no `task`
-  (anonymous track / too-narrow window), the client falls back to
+* Pow is a **per-claim client choice** (2026-11 hub API): the auth track sends
+  `"pow": true` when `[remote] pow=true` (default) and the hub attaches a task;
+  `pow_enabled` in `/api/status` is only the hub's emergency availability gate,
+  not a global mode switch. Anonymous claims never request pow.
+* If the client opted out (`[remote] pow=false`), is on the anonymous track, a
+  claimed window has no `task` (hub emergency gate / too-narrow window), or the
+  hub's `pow_enabled` is false, the client falls back to
   `POST /api/chunks/{id}/done`.
+* While scanning a pow window, each newly found proof triggers an immediate
+  `heartbeat` with `proofs_done=k` (no position fields). That is UI telemetry
+  only — the hub shows it as `chunks[].pow.done` in `/api/status`; it grants no
+  credit and does not advance the frozen window.
 
 ## Build
 
@@ -111,6 +122,7 @@ over the file.
 | `[remote] uri` | required | hub base URL |
 | `[remote] worker_name` | `vanity-<hostname>` | dashboard display name |
 | `[remote] capability` | `2^40` (1099511627776) | keys per claim; hub splits windows to this width, capped at 2^41 |
+| `[remote] pow` | `true` | opt into per-claim pow (`"pow": true`) on the auth track; set false for plain done |
 | `[remote] heartbeat_seconds` | `30` | lease refresh interval |
 | `[remote] gpu_index` | `0` | GPU index (same as `-gpuId`) |
 | `[identity] nsec` / `secret_key` | — | client private key (`nsec1…` or 64-hex) |
@@ -159,12 +171,14 @@ integration were tied to that service.
 * **Target representation:** a P2PKH or P2WPKH target is reduced to its hash160
   and re-encoded as P2PKH, because the pow proof targets are P2PKH-shaped
   hash160s and the scanning core compares hash160 values. P2SH/taproot targets
-  cannot be expressed this way; with pow enabled the client refuses to start
-  rather than loop on windows it can never prove.
+  cannot be expressed this way; when pow is opted in and available the client
+  refuses to start rather than loop on windows it can never prove.
 * **Global termination / solved broadcasts** are honoured from `claim`,
   `heartbeat`, `pow`, `win` and `/api/status`; the client stops cleanly.
-* **Heartbeats** send only `worker_id`. With an active pow task the hub freezes
-  the window anyway, so there is no progress to report and nothing to park.
+* **Heartbeats:** non-pow chunks send only `worker_id` (the core does not expose
+  a reliable live position). A pow chunk sends `proofs_done` on the periodic
+  heartbeat and immediately on each new proof; the hub freezes the window, so
+  there is nothing to park.
 * `poolclient.log` in the working directory contains the protocol log.
 
 ## Tests
@@ -189,14 +203,18 @@ python tests\run_mock_test.py                        # auth/claim/heartbeat/pow/
 # full GPU scan + pow against the mock (2^32-key window, ~1s on a 5070 Ti)
 python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 0x100000000
 
+# non-power-of-two window: guards the GPU range-split tail (the y-1 sentinel)
+python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 20972655838
+
 # full GPU scan + real target hit + POST /api/win (known test key in the window)
 python tests\run_mock_test.py --exe x64\Release\VanitySearch.exe --window 0x100000000 --known-target
 ```
 
 The mock verifies the submitted digest, the v2 envelopes and the endpoint flow.
-The crypto vectors are generated from the same `coincurve`/`cryptography`
-primitives the Python worker uses, and the C++-produced envelope is decrypted by
-the Python reference in `--check`.
+It also asserts that the client opted into pow (`"pow": true` on claim) and sent
+the per-proof `proofs_done` heartbeats. The crypto vectors are generated from the
+same `coincurve`/`cryptography` primitives the Python worker uses, and the
+C++-produced envelope is decrypted by the Python reference in `--check`.
 
 ## Security
 

@@ -106,6 +106,14 @@ def main():
             if hub.state.pow_verified != 1:
                 print("FAIL: expected one verified pow submission, got", hub.state.pow_verified)
                 failed = True
+            if not hub.state.claim_pows or not all(hub.state.claim_pows):
+                print("FAIL: claim did not opt into pow ('pow': true); flags =",
+                      hub.state.claim_pows)
+                failed = True
+            if 6 not in hub.state.proof_updates:
+                print("FAIL: expected proofs_done=6 on a heartbeat, saw",
+                      hub.state.proof_updates)
+                failed = True
             if hub.state.last_pow is None:
                 print("FAIL: no pow request was received")
                 failed = True
@@ -118,6 +126,8 @@ def main():
             print("note: exe reported a win (unexpected for this window)")
         print("claims=%d releases=%d pow_verified=%d wins=%d" % (
             hub.state.claims, hub.state.releases, hub.state.pow_verified, hub.state.wins))
+        print("claim_pows=%s proof_updates=%s" % (
+            hub.state.claim_pows, hub.state.proof_updates))
         events_path = os.path.join(BUILD, "mock_events.log")
         if os.path.exists(events_path):
             with open(events_path, "r", encoding="utf-8") as f:

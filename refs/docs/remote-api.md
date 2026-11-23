@@ -26,10 +26,10 @@
 | `GET /api/lookup` | 单 key / 区间状态查询（只读，Home 页查询抽屉）：done / pending / running / reserved / outside | §25 |
 | `GET /api/chunks/{id}` | 单 chunk 查询（只读） | §4 |
 | `POST /api/chunks/claim` | 领取（可能拆分） | §5 |
-| `POST /api/chunks/{id}/heartbeat` | 刷新 lease + 存进度 + 瞬态指标 | §6 |
+| `POST /api/chunks/{id}/heartbeat` | 刷新 lease + 存进度 + 瞬态指标（含 pow proof 进度遥测） | §6 |
 | `POST /api/chunks/{id}/done` | 声明扫完（不含命中） | §7 |
 | `POST /api/win` | 命中上报（取代 done） | §8 |
-| `POST /api/pow` | pow 全窗 digest 提交（Phase 2，`[pow]` 默认关） | §21 |
+| `POST /api/pow` | pow 全窗 digest 提交（Phase 2；pow 默认可用，客户端在 claim 里自选） | §21 |
 | `POST /api/chunks/{id}/release` | 保存进度回退 pending | §9 |
 | `GET /api/split` | 管理端：后台拆分大块 | §10 |
 | `POST /api/prune` | 管理端：后台清理 finished | §11 |
@@ -64,7 +64,7 @@
 | 轨 | worker_id 形态 | 干活语义 | client 账本（hub.db `clients`） |
 |---|---|---|---|
 | **匿名昵称轨**（现状，客户端零改动） | 自由文本昵称（如 `pc-1`），或未登记的 hex | 照旧匿名服务，进度仍零验证信任 | **不积累**：无行可积 |
-| **auth 轨**（客户端迁移后用） | 该 client 的 **pubkey**（64-hex / `npub`，且已 `POST /api/auth` 登记） | 干活正常派发/心跳/终态化；`[pow] enabled=true` 时 claim 的窗口挂 pow 任务（§21）、收敛走 `/api/pow` | **积累**：claim/done/win/heartbeat 刷 `last_work_at`（活跃）；`total_keys` 默认按 heartbeat 自报 `keys` 弱累计（基线 `last_keys` 落库跨重启）；**pow 开启时停用弱累计**、`total_keys` 唯一来源 = `/api/pow` 逐窗 `y−x` 的 **verified 口径**（§21.4） |
+| **auth 轨**（客户端迁移后用） | 该 client 的 **pubkey**（64-hex / `npub`，且已 `POST /api/auth` 登记） | 干活正常派发/心跳/终态化；claim 里带 `"pow": true` 时窗口挂 pow 任务（§21）、收敛走 `/api/pow`；缺省/`false` = 普通 claim | **积累**：claim/done/win/heartbeat 刷 `last_work_at`（活跃）；`total_keys` 默认按 heartbeat 自报 `keys` 弱累计（基线 `last_keys` 落库跨重启）；**该 client 进过 pow 模式（`clients.pow_mode=1`，粘性）后停用弱累计**、`total_keys` 唯一来源 = `/api/pow` 逐窗 `y−x` 的 **verified 口径**（§21.4） |
 
 **客户端怎么进 auth 轨**：先 `POST /api/auth` 登记（§15）——`pubkey` 是身份，`name` 传
 旧自由文本 `worker_id`（= 昵称，存 `clients.name` 供 UI）；此后干活端点把 **pubkey 当
@@ -164,6 +164,20 @@ curl http://{hub_ip}:42069/api/status
           "claimed_at": "2026-08-22 03:12:01",
           "progress_pct": 66.67,
           "direction": "fwd"
+        },
+        {
+          "id": 5,
+          "start_hex": "000000000000000000000000000000000000000000000000e000000000000000",
+          "current_hex": "000000000000000000000000000000000000000000000000e000000000000000",
+          "end_hex": "0000000000000000000000000000000000000000000000010000000000000000",
+          "claimed_at": "2026-08-22 03:12:01",
+          "progress_pct": 0.0,
+          "direction": "fwd",
+          "pow": {
+            "task_id": 42,
+            "total": 6,
+            "done": 3
+          }
         }
       ],
       "rate": 1345000.0,
@@ -189,7 +203,7 @@ curl http://{hub_ip}:42069/api/status
 | `workers[]` | `ip` / `worker_id` | 分组键 |
 | | `name` | **可选**：worker_id 是已登记 pubkey 时 = 该 client 昵称（auth `name`，见 §1 worker_id 双语义）；匿名昵称轨缺省 → 前端兜底显示 `worker_id` |
 | | `npub` | **可选**：同上条件 = 该 pubkey 的 NIP-19 bech32（`npub1…`，**完整值**，由归一化 pubkey 编码）；前端缩写成 `npub1abcd…wxyz` 显示在卡片上（完整值 `title`）。匿名昵称轨 / 旧 hub 无此键 |
-| | `total_keys` | **可选**：同上条件 = 该 client 的**累计工作量**（hub.db `clients.total_keys`，落库、**跨 hub 重启与跨 puzzle 存活**；默认按心跳自报 `keys` 弱累计，`pow_enabled` 时为 verified 口径，见 §1/§21.4）。前端压缩显示成「累计 32.1T」（完整数字挂 `title`，`format.fmtCompact`）。匿名昵称轨无此键 |
+| | `total_keys` | **可选**：同上条件 = 该 client 的**累计工作量**（hub.db `clients.total_keys`，落库、**跨 hub 重启与跨 puzzle 存活**；默认按心跳自报 `keys` 弱累计；该 client 进过 pow 模式后改为 verified 口径，见 §1/§21.4）。前端压缩显示成「累计 32.1T」（完整数字挂 `title`，`format.fmtCompact`）。匿名昵称轨无此键 |
 | | `last_work_at` | **可选**：同上条件 = 最近一次真正干活的时间（`clients.last_work_at`，claim/heartbeat/done/win//api/pow 刷新，auth 不碰）；登记了但没干过活为 `null`。匿名昵称轨无此键 |
 | | `last_heartbeat` | 该 worker 名下所有 chunk 中最新心跳时间（`YYYY-MM-DD HH:MM:SS`） |
 | | `chunk_count` / `chunks[]` | 名下 lease 数 / 明细 |
@@ -197,8 +211,9 @@ curl http://{hub_ip}:42069/api/status
 | | `telemetry` / `online` | **可选**（该设备上报过 `POST /api/telemetry` 才有）：hub.db 里最近一条机器级遥测快照（`{cpu?, gpu?, mem?, up_s?}`）与在线标记（按 `[telemetry] offline_seconds` 判定，与 chunk lease 存活性解耦）。纯增量字段，见 `docs/client-auth.md` 遥测一节 |
 | `chunks[]` | `start_hex` / `current_hex` / `end_hex` | 领取起点 / 当前进度 / 上界 |
 | | `claimed_at` | 领取时间 |
-| | `progress_pct` | `(current-start)/(end-start)×100`，两位小数；宽度为 0 时为 0 |
+| | `progress_pct` | `(current-start)/(end-start)×100`，两位小数；宽度为 0 时为 0。**pow 窗口恒为 0**（hub 冻结 current/end），前端改看下面的 `pow` |
 | | `direction` | `"fwd"` / `"rev"`——**瞬态缓存**（`routes.py::status` 内，由 `direction.py` 维护），由最近一次进度字段推断，重启/未上报默认 `"fwd"` |
+| | `pow` | **可选**：该 chunk 有 active pow 任务（§21）时存在，`{task_id, total, done}`——`total` = 任务公布的 proof 个数（`proof_hash160s` 长度），`done` = 客户端心跳自报的命中数（`metrics` 内存缓存，**不可验证、不参与记账**；收敛仍只由 `/api/pow` 的 digest 决定）。旧 hub / 非 pow chunk 无此键 |
 
 响应顶层另含 **`ranges[]`**：当前**活动**保留区间（`claim-range`/`heartbeat-range` 预留，
 **纯内存**，见 §19）。该字段只读展示，luckfind 客户端可忽略；空（无活动保留）时为空数组。
@@ -207,8 +222,9 @@ curl http://{hub_ip}:42069/api/status
 拆分/清理任务的运行状态与最近一次结果（HTTP 端点立刻返回 `accepted`，进度经这里广播；
 语义见 §10/§11）。同为纯增量键，客户端可忽略。
 
-顶层另含 **`pow_enabled: bool`**（Phase 2 总闸，默认 `false`，见 §21）：客户端启动时据此自查
-是否该进 pow 模式（`true` 且自身是已登记 client → claim 拿到的窗口会带 `task`）。纯增量键，
+顶层另含 **`pow_enabled: bool`**（Phase 2：hub 的 pow **可用性**，默认 `true`，见 §21）。
+它只表示 hub 没有紧急关闭 pow；**是否真的走 pow 由客户端自己决定**——想进 pow 就在
+claim 里带 `"pow": true`（且自身是已登记 auth 轨 client），否则按普通 claim 走。纯增量键，
 旧客户端/旧前端忽略即可。
 
 顶层另含 **`vault: string`**：命中扫币的收款地址（hub 配置 `[btc] vault` 的只读快照，见 §22）。
@@ -322,6 +338,7 @@ curl -X POST http://{hub_ip}:42069/api/chunks/claim \
 | `worker_id` | string | ✓ | 1–64 字符 |
 | `count` | int | ✓ | 1 ≤ count ≤ 1000 |
 | `capability` | int | ✗ | ≥0；声明客户端处理多少个 keys 后再 reclaim。0 或缺省 = 配置 `client_capability`（默认 2^41，可调）；大于 2^41 按 2^41 处理 |
+| `pow` | bool | ✗ | 缺省 `false` = 普通 claim（done 直过）；`true` = 客户端自选 pow 模式：本次交出的每个窗口附带 `task`，收敛走 `POST /api/pow`。要求 `worker_id` 是**已登记 pubkey**（否则 400）；hub 紧急总闸关（`pow_enabled=false`）时**静默退化**为无 task 的普通 claim |
 
 **200**
 
@@ -363,10 +380,11 @@ worker 命中——luckfind 读到即**停止工作**（`remote.rs` claim 后检
 仍是 false**（终止 ≠ solved），所以不会误报命中、不触发命中铃声。恢复运行只需管理
 页点「恢复运行」（§24.8），下一次 claim 即恢复派活，无需重启 hub。
 
-> **pow 任务挂载（Phase 2，`[pow]` 默认关）**：`pow_enabled` 为 `true` 且本次 `worker_id`
-> 是**已登记 pubkey**（§1 auth 轨）时，每个交出的窗口会附带一个 pow 任务——`chunks[]`
-> 项里多一把 `task` 键（见 §21.1）。**不带 `task`** 的 granted 项 = 无 pow 语义（pow 关 /
-> 匿名昵称轨 / 窗口过窄），客户端按老流程直接 done/release 即可。
+> **pow 任务挂载（Phase 2；pow 默认可用，客户端自选）**：本次 claim 带 `"pow": true`
+> 且 `worker_id` 是**已登记 pubkey**（§1 auth 轨）时，每个交出的窗口会附带一个 pow
+> 任务——`chunks[]` 项里多一把 `task` 键（见 §21.1）。**不带 `task`** 的 granted 项 =
+> 无 pow 语义（没带 `pow` / 匿名昵称轨 / 窗口过窄 / 紧急总闸关），客户端按老流程直接
+> done/release 即可。**旧客户端不传 `pow` 就永不被挂任务**——默认值刻意是 `false`。
 
 ### 领取语义（`puzzle.py`，`PuzzleService.claim`）
 
@@ -446,6 +464,15 @@ curl -X POST http://{hub_ip}:42069/api/chunks/4/heartbeat \
 | `end_hex` | string? | — | **反向**扫描收缩后的独占上界（`sk + 1`）；正向留空 |
 | `keys` | int? | — | worker 进程累计扫描 key 数（瞬态，≥0） |
 | `rate` | float? | — | 扫描速率 keys/s（瞬态，≥0） |
+| `proofs_done` | int? | — | **pow 窗口**自报已命中的 proof 个数（≥0）。UI 进度：hub 只按 `chunk_id` 缓存，随 `/api/status` 的 `chunks[].pow.done` 回显；**不可验证、不参与记账**（收敛看 §21 的 `/api/pow`）。旧客户端不带、旧 hub 忽略 |
+
+> **pow 窗口的 proof 进度心跳**：客户端每命中一个 proof 就立即发一次本端点，body 形如
+> `{"worker_id": "<pubkey>", "keys": 987654321, "rate": 1345000.0, "proofs_done": 3}`
+> ——不带 `current_hex`/`end_hex`（pow 窗口本来也不落位置）。它同时起到续租作用
+> （两个 proof 在窗口里可能隔得很远）。进度只进内存：`metrics.update_proofs` 按
+> `chunk_id` 缓存（只增不减；重领时 claim 清掉上一轮值），`/api/status` 展示时截到
+> `total` 并 prune 已离场的 chunk。**不产生 partial credit**——窗口能否完成仍只由
+> §21.3 的全窗 digest 决定。
 
 **200**
 
@@ -481,6 +508,7 @@ curl -X POST http://{hub_ip}:42069/api/chunks/4/heartbeat \
 | 保存进度 | SQLite | `current_hex`/`end_hex` 任一非空即 `UPDATE chunks` 对应列；**pow：该 chunk 有 active task 时跳过**（见下注，只续租不挪窗） |
 | 刷新 lease | SQLite | `UPDATE worker_leases SET heartbeat_at = now`（这是回收判据） |
 | 速率指标 | **内存** | `metrics.update`：`rate`/`keys` 按 `(ip, worker_id)` 缓存，不落库 |
+| proof 进度 | **内存** | `metrics.update_proofs`：`proofs_done` 按 `chunk_id` 缓存，只给 `/api/status` 的 `chunks[].pow.done` 显示；**不授信、不记账**。重领时 claim 清掉上一轮值，status 顺带清理已离场的 chunk |
 | 方向推断 | **内存** | `direction.update`：带 `current` → `"fwd"`，带 `end` → `"rev"` |
 
 > `current_hex` / `end_hex` 均为可选，旧客户端不传任何进度字段也完全合法——hub 仍会
@@ -490,7 +518,7 @@ curl -X POST http://{hub_ip}:42069/api/chunks/4/heartbeat \
 > **pow（Phase 2）**：有 active pow 任务（§21）的 chunk 其窗口**冻结在认领快照**——自报
 > `current_hex`/`end_hex` 移动会跳过 proof 位置、破坏全窗 digest 的验证前提，故 hub
 > **忽略进度字段、只刷 `heartbeat_at` 续租**（窗口不因心跳而挪，收敛只能走 §21
-> `POST /api/pow`）。pow 关 / 无任务 chunk 照旧保存进度。
+> `POST /api/pow`）。无 active task 的 chunk（没带 pow / 总闸关 / 窄窗）照旧保存进度。
 
 ---
 
@@ -525,7 +553,7 @@ curl -X POST http://{hub_ip}:42069/api/chunks/4/done \
 >
 > **pow（Phase 2）**：该 chunk 有 active pow 任务（§21）时，done 直接 **409**（自报
 > "扫完"不授信——可跳段、把没算过的 keys 记成 finished），须 `POST /api/pow` 提交全窗
-> digest 证明真扫过。pow 关 / 无任务 chunk 照旧直过。
+> digest 证明真扫过。无 active task 的 chunk（没带 pow / 总闸关 / 窄窗）照旧直过。
 
 ---
 
@@ -698,7 +726,7 @@ curl -X POST http://{hub_ip}:42069/api/chunks/4/release \
 >
 > **pow（Phase 2）**：有 active pow 任务（§21）的 chunk 无部分 credit——park 字段被忽略，
 > 整窗原样回 pending（窗口本就冻结在认领快照 `[x,y)`）、active task 取消；别的 worker
-> 重新 claim 会带**全新 task** 从头扫。pow 关 / 无任务 chunk 照旧保存进度回退。
+> 重新 claim 会带**全新 task** 从头扫。无 active task 的 chunk（没带 pow / 总闸关 / 窄窗）照旧保存进度回退。
 
 ---
 
@@ -830,7 +858,7 @@ pending+running 数；`before` = 清理前的状态分布。
   lease（用 `RECLAIM_TIMEOUT` 而非 `0`——快速重启对在跑 worker 透明），孤儿与空
   pending 照常处理。
 
-  **pow（Phase 2，`[pow]` 默认关）**：带 active pow 任务的 running 窗口是特例——
+  **pow（Phase 2；pow 默认可用，客户端 claim 时自选）**：带 active pow 任务的 running 窗口是特例——
   heartbeat 只续租不存进度，故不走「保存进度」边；其收敛只有两条：`POST /api/pow`
   成功（→ finished，见 §21.3），或 active task 被取消（release 弃窗 / win / reclaim /
   rollback / merge，行回 pending 或终态化）。图内 done 边对这类 chunk 无效（409）。
@@ -844,7 +872,7 @@ pending+running 数；`before` = 清理前的状态分布。
 |---|---|---|
 | `GET /api/status` | `remote.rs::connect`；`remote.rs::ticker` | 启动校验 + 每 10s 状态行；`meta.solved` → 启动即退出 |
 | `POST /api/chunks/claim` | `HubClient::claim`，调用点在 `remote_worker`（CPU）/ `remote_gpu_worker`（GPU） | 恒 `count=1`；响应 `solved` → 停止 |
-| `POST .../heartbeat` | `HubClient::heartbeat`，调用点在 `remote_worker` 的 `on_position` 闭包 / `remote_gpu_worker` | 每 30s，携带方向对应进度字段 + keys/rate；响应 `solved` → 提前放弃 |
+| `POST .../heartbeat` | `HubClient::heartbeat`，调用点在 `remote_worker` 的 `on_position` / `on_proof` 闭包、`remote_gpu_worker` 的两处 | 每 30s 携带方向对应进度字段 + keys/rate；**pow 窗口每命中一个 proof 额外立即发一次**（带 `proofs_done`，不带位置）；响应 `solved` → 提前放弃 |
 | `POST /api/win` | `HubClient::win`（命中分支，取代 done） | 命中时 `{worker_id, chunk_id, private_key?}`——`private_key` = 命中私钥 64 位小写 hex，**只在 auth 轨带**（`HubClient::win_body`，匿名明文轨省略） |
 | `POST /api/pow` | `HubClient::pow`，调用点在 pow 窗口扫完后的收敛分支 | `{worker_id, task_id, chunk_id, hashed_proof_key}`；proof 集齐后由 `converge_pow` 算出全窗 digest（§21） |
 | `POST .../done` | `HubClient::done`，调用点在两处 worker 主循环 | 整段扫完；**有 active pow 任务的窗口不调**（409，改走 `/api/pow`） |
@@ -1269,21 +1297,26 @@ lifespan 就绪。
 
 ---
 
-## 21. 工作量证明：claim 挂载 task + POST `/api/pow`（Phase 2，`[pow]` 默认关）
+## 21. 工作量证明：claim 自选 task + POST `/api/pow`（Phase 2）
 
 btcpuzzle.info 式 proof-of-work：在**物理拆分交出的窗口**上叠加"验证确实扫过近全窗"，堵
 Phase 1 的信任洞——已登记（auth 轨）client 的 heartbeat/done/release **自报进度**，hub 不
 验证它真扫过 keyspace（恶意/出错 worker 可跳段、把没算过的 keys 记成 finished）。
 
-**总闸 `[pow] enabled`（默认 `false`，env `LANHUB_POW_ENABLED`）**：关（出厂默认）时本整节
-**短路**——claim 不挂 task、done/release/heartbeat 全照 §5-9 旧语义、`/api/pow` 404，hub 与
-今日逐字节一致。配套 `sentinel_ends`（默认 true，`LANHUB_POW_SENTINEL_ENDS`），见
-`backend/config.toml` 注释掉的 `[pow]` 样板。**proof keys 数不是配置项**（唯一真值 =
-`powproof.PROOF_COUNT`，现 6），任务里也**不带 count 字段**——客户端按 `proof_hash160s`
-数组长度走；去掉旋钮的理由见 §21.1 末。
+**默认开启，但是 per-claim 的客户端选择**：pow 不是全局强制的 hub 模式，而是 claim 请求
+里的一个字段。`POST /api/chunks/claim` 带 `"pow": true`（且 `worker_id` 是已登记 pubkey）
+→ 本次交出的窗口附带 `task`、收敛走 `/api/pow`；**缺省 `pow=false`** → 普通 claim，
+done/release/heartbeat 全照 §5-9 旧语义，旧客户端零改动。hub 侧只保留一个**紧急回退
+总闸** `[pow] enabled`（默认 `true`，env `LANHUB_POW_ENABLED`）：置 false 时 claim 不挂
+task（带 `pow` 的请求静默退化）、`/api/pow` 404、已发出的 active 任务立即失效——用于
+真机验证出问题时的整队回退，语义与"无 pow"逐字节一致。配套 `sentinel_ends`（默认 true，
+`LANHUB_POW_SENTINEL_ENDS`），见 `backend/config.toml` 的 `[pow]` 段。**proof keys 数不是
+配置项**（唯一真值 = `powproof.PROOF_COUNT`，现 6），任务里也**不带 count 字段**——客户端
+按 `proof_hash160s` 数组长度走；去掉旋钮的理由见 §21.1 末。
 
 只对**已登记（auth 轨）client**收验：`worker_id` 归一化后是 `clients` 表已登记 pubkey 的
-窗口才挂任务；匿名昵称轨 / pow 关 → 不挂，行为逐字节不变。
+窗口才挂任务；匿名昵称轨即使带 `"pow": true` 也直接 **400**（让客户端明确知道自己没进
+verified 轨，而不是静默退化）。
 
 ### 21.1 证明模型（claim 响应附带 task）
 
@@ -1308,8 +1341,10 @@ hub **只落 `expected_digest`（SHA-256 单向）与 6 个 hash160，绝不落�
 ### 21.2 claim 挂载 + 窗口冻结（强制语义）
 
 **挂载条件**（全部满足才挂，任一不满足 → 该项无 `task`、按无 pow 语义放行）：
-`pow_enabled=true` 且 `worker_id` 是已登记 pubkey 且窗口宽 `y−x ≥ PROOF_COUNT+1`。太窄的窗
-（keyspace 近耗尽的末片才出现）不挂、plain done 直过。
+本次 claim 的 `pow=true` 且 `pow_enabled=true`（紧急总闸）且 `worker_id` 是已登记 pubkey
+且窗口宽 `y−x ≥ PROOF_COUNT+1`。太窄的窗（keyspace 近耗尽的末片才出现）不挂、plain done
+直过；**该 client 也不会因这次 claim 被置 pow 模式**（`pow_mode` 只在真挂上任务时置位，
+不会白丢普通轨的弱累计）。
 
 **claim 响应**（`chunks[]` 的 granted 项，pow 时多一把 `task` 键；`x_hex`/`y_hex` 即该项的
 `current_hex`/`end_hex`，与窗口同源）：
@@ -1330,7 +1365,8 @@ hub **只落 `expected_digest`（SHA-256 单向）与 6 个 hash160，绝不落�
 
 **窗口冻结**：有 active task 的 chunk，其窗口钉死在认领快照 `[x,y)`——
 - **heartbeat**（§6）：忽略 `current_hex`/`end_hex` 的 UPDATE，只刷 `heartbeat_at` 续租
-  （防自报挪窗跳过 proof）+ solved 广播照常；
+  （防自报挪窗跳过 proof）+ solved 广播照常；`proofs_done` 照收，但只进 UI 遥测
+  （见 §21.5）；
 - **done**（§7）：**409**（自报"扫完"不授信）——收敛只能 `POST /api/pow`；
 - **release**（§9）：按**弃整窗**处理——忽略 park 字段（行本就在 `[x,y)` 无需复位）、
   status→pending、删 lease、task→`cancelled` = "放弃整窗，别的 worker 带全新 task 从头扫"，
@@ -1372,7 +1408,7 @@ task 状态不变可重试的只有 400）：
 
 | 状态码 | 触发 | 说明 |
 |---|---|---|
-| **404** | task 不存在 | `{"detail": "pow task {id} 不存在"}`；pow 总闸关时 `/api/pow` 同样 404 |
+| **404** | task 不存在 | `{"detail": "pow task {id} 不存在"}`；紧急总闸关时 `/api/pow` 同样 404 |
 | **409** | task 非 `active` | 已 verified / cancelled——单次收敛，不可重复提交 |
 | **409** | `worker_id` 非合法 pubkey / ≠ task.worker_id | pow 只对已登记 client 发任务，归属不符拒收 |
 | **409** | task.chunk_id ≠ 路径 chunk_id | 任务与提交的 chunk 不符 |
@@ -1387,9 +1423,12 @@ task 状态不变可重试的只有 400）：
 ### 21.4 记账：verified 口径
 
 `verify_pow` 返回 `keys_scanned = y−x`；`routes.py` 把它交给 `client_store.record_verified`
-（hub.db）→ `clients.total_keys += y−x`、刷 `last_work_at`/`updated_at`。**pow 开启时**对已登记
-client 停用 heartbeat 的 keys 弱累计（`clients.mark_work` 只刷活跃）——`total_keys` 唯一来源 =
-逐窗 verified 的 `y−x`，无双计；**`POW_ENABLED=false`** 则老弱累计行为逐字节不变。
+（hub.db）→ `clients.total_keys += y−x`、刷 `last_work_at`/`updated_at`。**进了 pow 模式的
+client**（`clients.pow_mode=1`，首次成功挂上 task 时置位、粘性）停用 heartbeat 的 keys 弱
+累计（`clients.mark_work` 只刷活跃）——`total_keys` 唯一来源 = 逐窗 verified 的 `y−x`，
+无双计。**没进过 pow 的 client**（包括 pow 默认开启但一直走普通 claim 的）弱累计逐字节
+不变——pow 是客户端的选择，不是全局的记账改名。模式粘性是为了防双计：从 verified 切回
+弱累计时 `last_keys` 基线跨模式无法安全重算，会把已 verified 的 keys 再按自报加一遍。
 
 > **跨库非原子**：verify 终态化在工作库、`record_verified` 在 hub.db——与现有
 > done+`mark_work` 同款可接受限制（两库各自单写者 + WAL，忙点窗口极小）。幂等由
@@ -1398,6 +1437,29 @@ client 停用 heartbeat 的 keys 弱累计（`clients.mark_work` 只刷活跃）
 实现：纯逻辑 `backend/app/powproof.py`（可脱 ASGI 单测，coincurve 生成 proof 公钥）、
 `claim_tasks` 表 DDL `backend/app/db.py` / `scripts/schema.py`（HUB_OWN_SQL 双镜像）、
 强制路径与校验 `backend/app/puzzle.py`、端点 `backend/app/routes.py`、开关 `backend/app/config.py`。
+
+### 21.5 进度显示（UI 遥测，不授信）
+
+pow 窗口的 `current`/`end` 被冻结在认领快照上，`/api/status` 的 `progress_pct`
+（`(current−start)/width`）在整个扫描期间恒为 0，接近完成时直接跳到 100% 并离场。
+为了在 hub 页面上看到真实进度，客户端会把"已命中几个 proof"作为**纯遥测**上报：
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 上报 | `POST /api/chunks/{id}/heartbeat` 的 `proofs_done` | 客户端每命中一个新 proof 立即发一次（不等 30s），同时续租 |
+| 缓存 | `backend/app/metrics.py::update_proofs` | 按 `chunk_id` 存内存；只增不减；重领时 claim 调 `reset_proofs` 清上一轮；status 调 `prune_proofs` 清已离场 chunk |
+| 展示 | `/api/status` 的 `chunks[].pow` | `{task_id, total, done}`；`total` = `claim_tasks.proof_hash160s` 数组长度，`done` = 自报值截到 `total` |
+| 前端 | `frontend/src/components/Client.vue` | pow chunk 不画位置条，改画 `pow#<task_id>` + 分段条 + `k/N` |
+
+**边界**（与 §21.3/§21.4 一致）：
+
+- `proofs_done` **不可验证**——hub 只存 proof 的 hash160，无法从 k 反推客户端真的扫过哪些 key；
+  它**绝不**触发终态化、记账或部分 credit。窗口完成与否仍只由 `/api/pow` 的 `expected_digest`
+  决定。
+- 旧客户端不带该字段 → `done` 恒为 0，UI 只显示 `0/N`；旧 hub 不认识该字段 → 按普通心跳
+  处理（续租 + keys/rate），行为不退化。
+- 紧急总闸 `[pow] enabled=false` 时 `_active_task` 视为无任务，status 不再输出 `pow`；
+  窗口解冻后前端回到位置进度条。
 
 ---
 

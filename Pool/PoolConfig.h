@@ -9,6 +9,7 @@
 //   uri = "http://192.168.18.69:42069"
 //   worker_name = "pc-1"
 //   capability = 1099511627776        # keys per claim (2^40)
+//   pow = true                        # claim with "pow": true (auth track)
 //
 //   [identity]
 //   nsec = "nsec1..."                 # client private key (or secret_key hex)
@@ -30,6 +31,7 @@ public:
 	std::string remoteUri;
 	std::string workerName;
 	std::uint64_t capability;
+	bool powOptIn;        // claim with "pow": true (auth track only)
 	int heartbeatSeconds;
 	int gpuIndex;
 	int targetPuzzle; // 0 = take the puzzle number from /api/status

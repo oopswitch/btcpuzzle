@@ -759,7 +759,7 @@ int main(int argc, char* argv[]) {
 			targetMatchAddr = target;
 		}
 	}
-	if (!haveTargetHash && status.powEnabled && client.authenticated()) {
+	if (!haveTargetHash && cfg.powOptIn && status.powEnabled && client.authenticated()) {
 		logMessage(DANGER, "[lanhub] hub has pow enabled but the target address is not a "
 			"pubkey-hash target (P2PKH/P2WPKH); refusing to run a proof loop that can never verify");
 		delete secp;

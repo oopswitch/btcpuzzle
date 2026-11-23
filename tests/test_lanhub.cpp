@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
 			<< "uri = \"http://127.0.0.1:42069/\"\n"
 			<< "worker_name = \"test-worker\"\n"
 			<< "capability = 2^40\n"
+			<< "pow = false\n"
 			<< "heartbeat_seconds = 30\n"
 			<< "\n[identity]\n"
 			<< "nsec = \"" << nsec << "\"\n"
@@ -155,6 +156,7 @@ int main(int argc, char** argv) {
 		check(cfg.remoteUri == "http://127.0.0.1:42069", "config trims trailing slash", cfg.remoteUri);
 		check(cfg.workerName == "test-worker", "config worker_name");
 		check(cfg.capability == (1ull << 40), "config capability 2^40");
+		check(!cfg.powOptIn, "config pow opt-out");
 		check(cfg.secretInput == nsec, "config identity nsec");
 		check(cfg.hubPubkeyInput == npub, "config hub npub");
 		check(cfg.checkCompressedPk && !cfg.checkUncompressedPk, "config btc flags");

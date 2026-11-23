@@ -62,7 +62,7 @@ std::string sanitizeWorkerName(const std::string& in) {
 } // namespace
 
 PoolConfig::PoolConfig()
-	: capability(1ull << 40), heartbeatSeconds(30), gpuIndex(0), targetPuzzle(0),
+	: capability(1ull << 40), powOptIn(true), heartbeatSeconds(30), gpuIndex(0), targetPuzzle(0),
 	healthPath("/api/health"), statusPath("/api/status"), authPath("/api/auth"),
 	claimPath("/api/chunks/claim"), heartbeatPath("/api/chunks/{id}/heartbeat"),
 	donePath("/api/chunks/{id}/done"), powPath("/api/pow"), winPath("/api/win"),
@@ -240,6 +240,14 @@ PoolConfig PoolConfig::loadFromFile(const std::string& path, std::string& error)
 		if (parseUInt64(it->second, bits) && bits > 0 && bits <= 63) cfg.capability = 1ull << bits;
 	}
 	if (cfg.capability > kMaxCapability) cfg.capability = kMaxCapability;
+
+	it = values.find("remote.pow");
+	if (it == values.end()) it = values.find("remote.pow_mode");
+	if (it != values.end()) {
+		std::string v = lower(trim(it->second));
+		cfg.powOptIn = !(v == "false" || v == "0" || v == "no" || v == "off");
+	}
+
 	if ((it = values.find("remote.heartbeat_seconds")) != values.end()) {
 		cfg.heartbeatSeconds = std::atoi(it->second.c_str());
 	}

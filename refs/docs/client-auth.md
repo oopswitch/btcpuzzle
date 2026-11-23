@@ -264,12 +264,15 @@ luckfind `remote.rs` 已在启动流程接入（`connect()` 校验之后、首�
 
 ### 2.1 claim 时 hub 基于客户端能力值设计 task（任务区间 x～y）——【决策定稿】保留物理拆分
 
-> **定稿注（2026-09-09，hub 先行；2026-09-10 补 Rust 客户端镜像）**：Phase 2 的 **hub 侧
-> 已闭环**，按 §2.1-2.4 锁定设计（物理拆分保持、6 proof keys + sentinel、全窗 digest、无奖励
-> 只 verified 记账、`[pow]` 总闸默认关）；**luckfind（Rust）客户端镜像已落地**（本地提交未推，
-> 细则见其 `docs/remote-protocol.md` §8），**vanity_worker 的 Python 半边仍是待决清单项**。
-> 协议级契约（claim task 结构、`POST /api/pow`、窗口冻结、状态码）以 `remote-api.md` §21 为准，
-> 本节记设计与决策；**真机验证（CUDA/Metal 端到端）跑通前，生产 hub 保持 `enabled=false`**。
+> **定稿注（2026-09-09，hub 先行；2026-09-10 补 Rust 客户端镜像；2026-11 改为默认可用 +
+> 客户端自选）**：Phase 2 的 **hub 侧已闭环**，按 §2.1-2.4 锁定设计（物理拆分保持、6 proof
+> keys + sentinel、全窗 digest、无奖励只 verified 记账）；**pow 默认可用，但不再由配置强制**：
+> 客户端在 `POST /api/chunks/claim` 里带 `"pow": true` 才进 pow 模式（缺省 = 普通 claim，
+> 旧客户端行为不变），hub 侧只留 `[pow] enabled` 紧急回退总闸（默认 true）。**luckfind
+> （Rust）客户端镜像已落地**（本地提交未推，细则见其 `docs/remote-protocol.md` §8），其
+> claim body 已在 **auth 轨**带 `"pow": true`（匿名轨刻意不带——hub 对匿名 + pow 回 400；
+> 缺该字段 = 自动退回普通 done 轨）；**vanity_worker 的 Python 半边仍是待决清单项**。协议级契约（claim task 结构、
+> `POST /api/pow`、窗口冻结、状态码）以 `remote-api.md` §21 为准，本节记设计与决策。
 
 原设计点：claim 命中 chunk 后是否继续把宽 chunk **物理拆成新行**、交恰为 capability 宽的
 窗口（现状），还是改在 chunk 行上做**逻辑任务切分**（不拆表、靠 verified 上报推进
@@ -314,7 +317,7 @@ worker 无法只奔 proof 位置跳扫。防伪论证同前：下发的是 160 �
 **claim 响应（已实现）**：`chunks[]` granted 项在 pow 时带 `task` 键
 （`{task_id, x_hex, y_hex, proof_hash160s}`，`task_id` 后续提交用；**不带 count 字段**——
 proof_hash160s 数组长度即个数，客户端按数组长度走），见 `remote-api.md` §21.1。task 键缺省
-= 无 pow 语义（pow 关 / 匿名轨 / 窗宽 < PROOF_COUNT+1），客户端按老 done 直过。
+= 无 pow 语义（没带 `"pow": true` / 匿名轨 / 窗宽 < PROOF_COUNT+1），客户端按老 done 直过。
 
 ### 2.3 pow API：客户端提交全窗 digest，hub 验证后终态化（已实现）
 
@@ -340,9 +343,15 @@ pubkey，409）→ `task.chunk_id` == 提交 chunk_id 且该 chunk 此刻 runnin
 
 **与现有上报的关系（落地收紧）**：原 §2.3 设想的"pow 下 heartbeat 不再推进进度、release 改
 交回已证部分"只对**挂了 active task 的 chunk**生效（窗口冻结：heartbeat 只续租、release=弃
-整窗、done 409）；**无 task 的 chunk**（pow 关/匿名轨/窄窗）heartbeat/release/done 照旧——
-出厂 `[pow] enabled=false` ⇒ 全旧行为逐字节不变。命中仍走 `POST /api/win`，win 终态化 chunk
-时 active task 一并作废（真命中优先级最高）。
+整窗、done 409）；**无 task 的 chunk**（没带 `pow` / 匿名轨 / 窄窗 / 紧急总闸关）
+heartbeat/release/done 照旧——缺省 `pow=false` ⇒ 全旧行为逐字节不变。命中仍走
+`POST /api/win`，win 终态化 chunk 时 active task 一并作废（真命中优先级最高）。
+
+> **2026-11 增补（纯 UI 遥测）**：active task 的窗口上，客户端每命中一个新 proof 仍会发一次
+> heartbeat，带 `proofs_done = k`（不带 `current_hex`/`end_hex`）。hub 按 `chunk_id` 存内存
+> (`metrics.update_proofs`)，经 `/api/status` 的 `chunks[].pow{task_id,total,done}` 给前端画
+> `k/N`。它**不推进窗口、不产生 credit、不可验证**——冻结语义与全窗 digest 收敛不变；
+> 详见 `remote-api.md` §6/§21.5。
 
 ### 2.4 诚实边界 / 攻击面——【决策定稿】
 
@@ -359,22 +368,28 @@ pubkey，409）→ `task.chunk_id` == 提交 chunk_id 且该 chunk 此刻 runnin
    干净的有意收紧。窗口 = capability 宽（默认 ≥ 6.5M keys），被打断重扫是可接受成本。
 4. **反向扫（REV）**：digest 恒按升序 32B-BE concat（与扫描方向无关），正/反扫集齐即同值；
    sentinel 双端各钉一个，两方向都会集齐。方向仅审计用途，不影响验证/记账。
-5. **`total_keys` 口径【定稿：verified 口径】**：pow 开启且已登记时 `total_keys` 主体来源 =
-   `/api/pow` 逐窗 `y−x`（裸上报 `keys` 只作瞬态趋势 + 刷活跃，不再弱累计，防双计）；pow 关
-   则老弱累计逐字节不变。**例外（2026-11）**：管理端 `POST /api/merge-btcpuzzle-info` 可选带
-   `npub`，把本次实际并入的 `keys_scanned` 记进同一本账（`clients.record_merged`）——这是
-   管理员对"该 client 跑了那段外部 pool"的背书，与 pow verified 并列，**不受 `[pow] enabled`
-   影响**（pow 开时也写）。故 pow 开且已登记时 `total_keys` = verified + 管理端合并背书，
-   不是严格的 verified-only；两来源都不经过 worker 自报。
+5. **`total_keys` 口径【定稿：per-client verified 口径】**：**进了 pow 模式的 client**
+   （`clients.pow_mode=1`，首次真挂上 task 时置位、粘性）`total_keys` 主体来源 =
+   `/api/pow` 逐窗 `y−x`（裸上报 `keys` 只作瞬态趋势 + 刷活跃，不再弱累计，防双计）；
+   一直走普通 claim 的 client（含 pow 默认可用但自己不 opt-in 的）弱累计逐字节不变。
+   粘性是为了防双计：切回普通 claim 时 `last_keys` 基线跨模式无法安全重算，恢复弱累计会
+   把已 verified 的 keys 再按自报加一遍。**例外（2026-11）**：管理端
+   `POST /api/merge-btcpuzzle-info` 可选带 `npub`，把本次实际并入的 `keys_scanned` 记进
+   同一本账（`clients.record_merged`）——这是管理员对"该 client 跑了那段外部 pool"的背书，
+   与 pow verified 并列，**不受 `[pow] enabled` 影响**（pow 开时也写）。故 pow client 的
+   `total_keys` = verified + 管理端合并背书，不是严格的 verified-only；两来源都不经过
+   worker 自报。
 
 **hub 侧落地范围（已实现）**：新增 `claim_tasks` 表（`db.py`/`schema.py` HUB_OWN_SQL 双镜像）
-+ `POST /api/pow` + claim granted 项带 `task` + active-task 窗口冻结/取消点（release 弃窗 /
-win / reclaim / rollback / merge / prune）+ `/api/status` 顶层 `pow_enabled` + `[pow]` 总闸
-默认关。拆分/`small_chunks`/rollback 原样保留（§2.1 决策）。**luckfind 客户端镜像已落地**
++ `POST /api/pow` + claim 带 `"pow": true` 时 granted 项带 `task` + active-task 窗口冻结/
+取消点（release 弃窗 / win / reclaim / rollback / merge / prune）+ `/api/status` 顶层
+`pow_enabled` + `[pow]` 紧急总闸默认开。拆分/`small_chunks`/rollback 原样保留（§2.1 决策）。**luckfind 客户端镜像已落地**
 （2026-09-10）：`remote.rs` 解析 grant 的 `task`、扫描循环加 proof hash160 比对（命中走独立
 sink、不碰全队共享的 hit/stop 标志）、集齐后 `POST /api/pow` 收敛；CPU 与 GPU 两条路径同批
 （缺一即 livelock）。**vanity_worker 的 Python 半边仍待做**（身份门禁已就位：identity.json
-在即 auth 轨）——**真机验证跑通前生产 hub 保持 `[pow] enabled=false`**。
+在即 auth 轨）。**默认可用 + 客户端 opt-in 的落地顺序是安全的**：客户端不主动带
+`"pow": true` 就不会拿到 task，旧行为不受影响；真机验证（CUDA/Metal 端到端）只需在
+个别客户端上先 opt-in，不必再改 hub 配置。
 
 ---
 
@@ -488,8 +503,9 @@ sink、不碰全队共享的 hit/stop 标志）、集齐后 `POST /api/pow` 收�
       出自持该 client 私钥的机器，`wire.unwrap`）；Phase 2 的"解得开 ⇔ 持钥属实"是其更强形态。
 - [x] **[Phase 2]** hub 侧工作量证明**已实现闭环**（2026-09-09，§2.1-2.4 决策定稿）：`claim_tasks`
       表 + `POST /api/pow` + claim granted 项带 `task` + active-task 窗口冻结/取消点 +
-      `clients.record_verified`（verified 口径）+ `/api/status` `pow_enabled` + **`[pow]`
-      总闸默认关**（`config.py`/`config.toml`）。契约见 `remote-api.md` §21，实现见
+      `clients.record_verified`（verified 口径）+ `/api/status` `pow_enabled` + **pow 默认
+      可用、客户端 claim 时带 `pow:true` 自选**（`[pow] enabled` 仅作紧急总闸，默认 true；
+      记账用 per-client `clients.pow_mode`）。契约见 `remote-api.md` §21，实现见
       `puzzle.py`/`powproof.py`/`routes.py`/`clients.py`/`db.py`。
 - [x] **[Phase 2]** §2.1 决策（2026-09-09）：**保留物理拆分**，不做逻辑任务切分——
       `small_chunks`/`split`/`prune`/rollback 原样保留；task 区间 == 认领交出的窗口。
@@ -501,7 +517,7 @@ sink、不碰全队共享的 hit/stop 标志）、集齐后 `POST /api/pow` 收�
       `POST /api/pow`；CPU/GPU 同批。单测 81 passed。
 - [ ] **[Phase 2]** **vanity_worker（Python）客户端镜像**（仍待做，跨仓——需先给
       `/Users/jerin/Dev/scripts` 建 git 仓）；连同 pow 真机验证（CUDA `configure_chunk`、
-      Metal 端到端）跑通前，生产 hub 保持 `[pow] enabled=false`。
+      Metal 端到端）——现在按客户端逐个加 `pow:true` opt-in 验证即可，不需要动 hub 配置。
 - [ ] **[Phase 2]** Phase 2 下 heartbeat / status 中 client 视图（`last_heartbeat` 现读自
       `worker_leases.heartbeat_at`）与 `clients.last_work_at` 的合并口径（随客户端镜像一起收）。
 - [ ] **[测试]** 命中路径（`/api/win`）在加密信封下的错误语义（409/已 solved 照旧）回归测试。

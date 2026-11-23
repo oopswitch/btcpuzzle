@@ -4,12 +4,16 @@
 Implements just enough of docs/remote-api.md:
   GET  /api/status                  -> meta + pow_enabled
   POST /api/auth                    -> v1 ECIES envelope with hub_pubkey
-  POST /api/chunks/claim            -> one window + a 6-proof pow task (v2 sealed)
-  POST /api/chunks/{id}/heartbeat   -> ok (v2 sealed)
+  POST /api/chunks/claim            -> one window; a 6-proof task only when the
+                                       claim carries "pow": true (v2 sealed)
+  POST /api/chunks/{id}/heartbeat   -> ok; records proofs_done telemetry (v2 sealed)
   POST /api/chunks/{id}/release     -> ok (v2 sealed)
   POST /api/chunks/{id}/done        -> ok (v2 sealed)
   POST /api/pow                     -> verifies SHA256(sorted 32B proof keys)
   POST /api/win                     -> ok
+
+The mock tracks `claim_pows` and `proof_updates` so the test runner can assert
+that the client opted into pow and emitted per-proof progress heartbeats.
 
 All crypto mirrors the reference implementation byte for byte, so a client that
 talks to this mock is speaking the same protocol as the real hub.
@@ -136,6 +140,8 @@ class HubState:
         self.claims = 0
         self.releases = 0
         self.wins = 0
+        self.claim_pows = []       # per-claim "pow" opt-in flag
+        self.proof_updates = []    # proofs_done values seen on heartbeats
         self.last_pow = None
         self.task_file = None
         self.events_path = None
@@ -342,25 +348,33 @@ class Handler(BaseHTTPRequestHandler):
                     if hub.solved:
                         self._send(200, {"granted": 0, "chunks": [], "solved": True})
                         return
+                    want_pow = bool(inner.get("pow"))
+                    hub.claim_pows.append(want_pow)
                     chunk_id = hub.next_id
                     hub.next_id += 1
                     hub.claims += 1
                     task, doc = hub.build_task(chunk_id)
                     hub.write_task_file(doc)
+                chunk_payload = {
+                    "id": chunk_id,
+                    "current_hex": "%064x" % (int(doc["x_hex"], 16)),
+                    "end_hex": "%064x" % (int(doc["y_hex"], 16)),
+                }
+                if want_pow:
+                    chunk_payload["task"] = task
                 self._send(200, hub.seal({
                     "granted": 1,
-                    "chunks": [{
-                        "id": chunk_id,
-                        "current_hex": "%064x" % (int(doc["x_hex"], 16)),
-                        "end_hex": "%064x" % (int(doc["y_hex"], 16)),
-                        "task": task,
-                    }],
+                    "chunks": [chunk_payload],
                     "solved": False,
                 }))
                 return
 
             if self.path.startswith("/api/chunks/") and self.path.endswith("/heartbeat"):
                 chunk_id = int(self.path.split("/")[3])
+                proofs_done = inner.get("proofs_done")
+                if isinstance(proofs_done, int) and not isinstance(proofs_done, bool):
+                    with hub.lock:
+                        hub.proof_updates.append(proofs_done)
                 self._send(200, hub.seal({"ok": True, "solved": False}))
                 return
 

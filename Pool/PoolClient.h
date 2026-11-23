@@ -91,7 +91,7 @@ private:
 	void startHeartbeat(long long chunkId);
 	void stopHeartbeat();
 	void heartbeatLoop();
-	bool heartbeatOnce(std::string& error);
+	bool heartbeatOnce(std::string& error, bool withProofs);
 
 	// Performs one request; wraps/decrypts the v2 envelope when authMode_ is on.
 	bool apiRequest(const std::string& method, const std::string& url,
@@ -139,6 +139,7 @@ private:
 	std::thread heartbeatThread_;
 	std::atomic<bool> heartbeatRunning_;
 	std::atomic<long long> heartbeatChunkId_;
+	std::atomic<bool> currentChunkHasTask_;
 	int heartbeatSeconds_;
 };
 

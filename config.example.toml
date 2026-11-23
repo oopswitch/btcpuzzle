@@ -24,6 +24,13 @@ worker_name = ""
 # lanhub caps this at 2^41.  You can also write powers of two as "2^40".
 capability = 1099511627776
 
+# Opt into lanhub's per-claim pow mode.  Requires the auth track (client
+# identity); anonymous claims never request pow.  true => claim body carries
+# "pow": true and the hub attaches a proof task when available.  Set false to
+# keep the old plain done() flow.  The hub's pow_enabled is only an emergency
+# availability gate; if it is off, pow claims silently degrade to done().
+pow = true
+
 # Lease refresh interval.  Must be well below the hub's reclaim timeout (120s).
 heartbeat_seconds = 30
 
