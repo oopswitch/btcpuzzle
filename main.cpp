@@ -74,6 +74,10 @@ const int EXIT_INTERRUPTED = 130;
 
 std::atomic<bool> gShutdownRequested(false);
 std::atomic<VanitySearch*> gActiveSearch(NULL);
+// Guards the live-scan telemetry: the heartbeat thread reads the active
+// VanitySearch while the scan runs, the main thread retires it (and folds its
+// key count into the cumulative total) when the window is done.
+std::mutex gSearchTelemetryMutex;
 
 bool shutdownRequested() {
 	return gShutdownRequested.load();
@@ -747,7 +751,25 @@ int main(int argc, char* argv[]) {
 		if (std::regex_search(text, match, re)) cfg.gpuName = match[1].str();
 	}
 
+	// Keys scanned by windows that already finished; the heartbeat provider
+	// adds the live window's progress on top of this.
+	uint64_t scannedKeysDone = 0;
+
 	PoolClient client(cfg, secp);
+
+	// Heartbeat telemetry (lanhub §6): process-cumulative keys + the smoothed
+	// scan rate the terminal shows.  The provider runs on the heartbeat thread
+	// while the main thread is blocked inside Search().
+	client.setProgressProvider([&]() {
+		PoolProgress progress;
+		std::lock_guard<std::mutex> lock(gSearchTelemetryMutex);
+		progress.keys = scannedKeysDone;
+		if (VanitySearch* v = gActiveSearch.load()) {
+			progress.keys += v->getScannedKeys();
+			progress.rate = v->getScanRate();
+		}
+		return progress;
+	});
 
 	// Give a claimed window back to the hub instead of letting the lease expire.
 	// release() also cancels the active pow task, so a re-claim starts clean.
@@ -1100,7 +1122,16 @@ int main(int argc, char* argv[]) {
 		});
 
 		v->Search(gpuId, gridSize);
-		gActiveSearch.store(NULL);
+
+		// Retire the live scan and fold its keys into the cumulative counter
+		// the heartbeat reports.  Holding the same mutex the provider takes
+		// makes the heartbeat's read of *v safe against the delete below.
+		{
+			std::lock_guard<std::mutex> lock(gSearchTelemetryMutex);
+			gActiveSearch.store(NULL);
+			scannedKeysDone += v->getScannedKeys();
+		}
+
 		client.endChunk();
 		delete v;
 

@@ -33,6 +33,20 @@
 
 using namespace std;
 
+namespace {
+
+// Monotonic publication of the scanned-key snapshot.  Several GPU threads
+// publish concurrently, and the heartbeat thread must never observe the count
+// going backwards (the hub uses it for weak work accumulation).
+void publishScannedKeys(std::atomic<uint64_t>& slot, uint64_t value) {
+	uint64_t current = slot.load(std::memory_order_relaxed);
+	while (current < value &&
+		!slot.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+	}
+}
+
+} // namespace
+
 Point Gn[GRP_SIZE / 2];
 Point _2Gn;
 
@@ -49,6 +63,8 @@ VanitySearch::VanitySearch(Secp256K1* secp, vector<std::string>& inputAddresses,
 	this->bc = bc;	
 	this->endOfSearch = false;
 	this->stopRequested = false;
+	scannedKeys.store(0, std::memory_order_relaxed);
+	scanRate.store(0.0, std::memory_order_relaxed);
 	
 	addresses.clear();
 
@@ -1000,18 +1016,18 @@ void VanitySearch::FindKeyGPU(TH_PARAM* ph) {
 				privateKeys[i].Add((uint64_t)STEP_SIZE);
 			}
 
+			counters[thId] += (uint64_t)(STEP_SIZE)*numThreadsGPU; // Point
+			// Publish the batch right away so a heartbeat triggered from a
+			// found key (pow proofs) reports a fresh count instead of the
+			// last 1s terminal sample.
+			publishScannedKeys(scannedKeys, getGPUCount());
+
 			if (privateKeys[0].IsGreaterOrEqual(&firstGPUThreadLastPrivateKey))
 			{				
 				fflush(stdout);
 				//endOfSearch = true;
 
-				counters[thId] += (uint64_t)(STEP_SIZE)*numThreadsGPU; // Point					
-
 				break;
-			}
-			else
-			{				
-				counters[thId] += (uint64_t)(STEP_SIZE)*numThreadsGPU; // Point					
 			}
 		}
 	}
@@ -1078,6 +1094,8 @@ void VanitySearch::Search(std::vector<int> gpuId, std::vector<int> gridSize) {
 	nbFoundKey = 0;
 
 	memset(counters, 0, sizeof(counters));	
+	scannedKeys.store(0, std::memory_order_relaxed);
+	scanRate.store(0.0, std::memory_order_relaxed);
 
 	TH_PARAM* params = (TH_PARAM*)malloc(numGPUs * sizeof(TH_PARAM));
 	memset(params, 0, numGPUs * sizeof(TH_PARAM));
@@ -1152,6 +1170,9 @@ void VanitySearch::Search(std::vector<int> gpuId, std::vector<int> gridSize) {
 			avgKeyRate += lastkeyRate[nbSample];			
 		}
 		avgKeyRate /= (double)(nbSample);		
+		// scannedKeys is published per batch by the GPU threads (fresher than
+		// this 1s sample); only the smoothed rate comes from here.
+		scanRate.store(avgKeyRate, std::memory_order_relaxed);
 
 		if (isAlive(params)) {			
 			fprintf(stdout, "%.2f MK/s (2^%.2f) %s[%d]\r",
@@ -1180,6 +1201,10 @@ void VanitySearch::Search(std::vector<int> gpuId, std::vector<int> gridSize) {
 		lastCount = count;		
 		t0 = t1;
 	}
+
+	// Publish the final count: the last batch may have finished after the last
+	// 1s sample, and the pool client folds this value into its cumulative keys.
+	publishScannedKeys(scannedKeys, getGPUCount());
 
 	// wait all cpu threads to finish
 	for (int j = 0; j < numGPUs; j++)

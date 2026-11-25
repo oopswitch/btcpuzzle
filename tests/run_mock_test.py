@@ -122,12 +122,47 @@ def main():
                 if task is None or task["digest"] != hub.state.last_pow.get("hashed_proof_key"):
                     print("FAIL: submitted digest does not match the task")
                     failed = True
+        if not args.exe:
+            # The protocol test installs a fixed provider after the first
+            # heartbeat, so every later heartbeat (the explicit one plus the
+            # six proof-progress ones) must carry exactly these values.
+            if not hub.state.heartbeat_keys or any(
+                    k != 123456789 for k in hub.state.heartbeat_keys):
+                print("FAIL: heartbeat keys telemetry mismatch:", hub.state.heartbeat_keys)
+                failed = True
+            if not hub.state.heartbeat_rates or any(
+                    abs(r - 3686500000.0) > 0.5 for r in hub.state.heartbeat_rates):
+                print("FAIL: heartbeat rate telemetry mismatch:", hub.state.heartbeat_rates)
+                failed = True
+            # Exactly one heartbeat (the one sent before the provider was set)
+            # must be telemetry-free.
+            if len(hub.state.proof_updates) - len(hub.state.heartbeat_keys) != 1:
+                print("FAIL: expected one heartbeat without telemetry; proofs=%d telemetry=%d"
+                      % (len(hub.state.proof_updates), len(hub.state.heartbeat_keys)))
+                failed = True
+        elif not args.known_target:
+            # The real client reports its own numbers: keys must be present,
+            # non-negative and monotonic; rates non-negative.
+            if not hub.state.heartbeat_keys:
+                print("FAIL: no heartbeat carried keys telemetry")
+                failed = True
+            elif any(a > b for a, b in zip(hub.state.heartbeat_keys, hub.state.heartbeat_keys[1:])):
+                print("FAIL: keys telemetry went backwards:", hub.state.heartbeat_keys)
+                failed = True
+            if not hub.state.heartbeat_rates:
+                print("FAIL: no heartbeat carried rate telemetry")
+                failed = True
+            elif any(r < 0 for r in hub.state.heartbeat_rates):
+                print("FAIL: negative rate telemetry:", hub.state.heartbeat_rates)
+                failed = True
         if args.exe and hub.state.wins and not args.known_target:
             print("note: exe reported a win (unexpected for this window)")
         print("claims=%d releases=%d pow_verified=%d wins=%d" % (
             hub.state.claims, hub.state.releases, hub.state.pow_verified, hub.state.wins))
         print("claim_pows=%s proof_updates=%s" % (
             hub.state.claim_pows, hub.state.proof_updates))
+        print("heartbeat_keys=%s heartbeat_rates=%s" % (
+            hub.state.heartbeat_keys, hub.state.heartbeat_rates))
         events_path = os.path.join(BUILD, "mock_events.log")
         if os.path.exists(events_path):
             with open(events_path, "r", encoding="utf-8") as f:

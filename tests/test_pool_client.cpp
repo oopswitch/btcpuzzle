@@ -108,7 +108,18 @@ int main(int argc, char** argv) {
 	check(task.stringOr("y_hex") == chunk.endHex, "task y matches window");
 
 	client.beginChunk(chunk);
-	check(client.heartbeatNow(error), "heartbeat", error);
+	// Without a provider the heartbeat keeps the plain body (no keys/rate).
+	check(client.heartbeatNow(error), "heartbeat without telemetry", error);
+
+	// With a provider every heartbeat carries the scanner telemetry; the mock
+	// hub checks the values (run_mock_test.py).
+	client.setProgressProvider([]() {
+		PoolProgress progress;
+		progress.keys = 123456789ULL;
+		progress.rate = 3686500000.0; // 3686.5 MK/s
+		return progress;
+	});
+	check(client.heartbeatNow(error), "heartbeat with telemetry", error);
 
 	const JsonValue& proofKeys = task["proof_keys"];
 	for (std::size_t i = 0; i < proofKeys.size(); ++i) {

@@ -99,6 +99,13 @@ public:
 	// scanned to the end before the client can release the lease.
 	void requestStop();
 
+	// Live scan telemetry, polled by the pool client's heartbeat thread while
+	// the main thread is blocked in Search().  scannedKeys is the number of
+	// keys covered by the current scan, scanRate the smoothed keys/s printed
+	// on the terminal.  Both read 0 before the first batch / when idle.
+	uint64_t getScannedKeys() const { return scannedKeys.load(std::memory_order_relaxed); }
+	double getScanRate() const { return scanRate.load(std::memory_order_relaxed); }
+
 	void FindKeyGPU(TH_PARAM* p);
 	void setKeyFoundCallback(KeyFoundCallback cb) {
 		keyCallback = cb;
@@ -144,6 +151,10 @@ private:
 	int searchMode;
 	bool stopWhenFound;
 	std::atomic<bool> endOfSearch;
+	// Snapshots published for the heartbeat thread.  Relaxed atomics: the
+	// reader only wants "recent", never a synchronised value.
+	std::atomic<uint64_t> scannedKeys;
+	std::atomic<double> scanRate;
 	// Sticky: set by requestStop() and never cleared by Search(), so a Ctrl+C
 	// that lands just before Search() starts still aborts that window.
 	std::atomic<bool> stopRequested;

@@ -21,6 +21,7 @@
 #define POOL_CLIENT_H
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -33,6 +34,15 @@
 
 class Secp256K1;
 class LanHubCrypto;
+
+// Telemetry carried on every heartbeat (lanhub §6).  keys is the number of
+// keys this process has scanned so far; rate is the current scan rate in
+// keys/s (the same smoothed figure the terminal prints).
+struct PoolProgress {
+	unsigned long long keys;
+	double rate;
+	PoolProgress() : keys(0), rate(0.0) {}
+};
 
 class PoolClient {
 public:
@@ -53,6 +63,12 @@ public:
 	void beginChunk(const LanHubChunk& chunk);
 	void endChunk();
 	bool heartbeatNow(std::string& error);
+
+	// Source for the heartbeat's keys/rate telemetry.  Called from the
+	// heartbeat thread (and from heartbeatNow) while the embedder's scan runs,
+	// so the callable must outlive the client.  It may be installed after
+	// beginChunk(); without one the heartbeat keeps its plain body.
+	void setProgressProvider(std::function<PoolProgress()> provider);
 
 	// Terminal reports.  Return false only on transport/parse failure; inspect
 	// reply.httpStatus for the lanhub semantics (400/404/409/...).
@@ -141,6 +157,8 @@ private:
 	std::atomic<long long> heartbeatChunkId_;
 	std::atomic<bool> currentChunkHasTask_;
 	int heartbeatSeconds_;
+	std::mutex providerMutex_;
+	std::function<PoolProgress()> progressProvider_;
 };
 
 // Application log (kept here because main.cpp and the client share it).

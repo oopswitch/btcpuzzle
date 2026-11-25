@@ -142,6 +142,8 @@ class HubState:
         self.wins = 0
         self.claim_pows = []       # per-claim "pow" opt-in flag
         self.proof_updates = []    # proofs_done values seen on heartbeats
+        self.heartbeat_keys = []   # keys telemetry seen on heartbeats
+        self.heartbeat_rates = []  # rate telemetry seen on heartbeats
         self.last_pow = None
         self.task_file = None
         self.events_path = None
@@ -375,6 +377,14 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(proofs_done, int) and not isinstance(proofs_done, bool):
                     with hub.lock:
                         hub.proof_updates.append(proofs_done)
+                keys = inner.get("keys")
+                if isinstance(keys, int) and not isinstance(keys, bool):
+                    with hub.lock:
+                        hub.heartbeat_keys.append(keys)
+                rate = inner.get("rate")
+                if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+                    with hub.lock:
+                        hub.heartbeat_rates.append(float(rate))
                 self._send(200, hub.seal({"ok": True, "solved": False}))
                 return
 

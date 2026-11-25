@@ -18,8 +18,10 @@ GET  /api/status                target address, puzzle number, solved / pow stat
 POST /api/chunks/claim          claim one window [current_hex, end_hex)
                                 (auth track: "pow": true when [remote] pow=true)
        ... scan the window with the VanitySearch core ...
-POST /api/chunks/{id}/heartbeat keep the lease alive (30s default); a pow
-                                window also sends proofs_done after each proof
+POST /api/chunks/{id}/heartbeat keep the lease alive (30s default); every
+                                heartbeat reports the live `keys`/`rate`
+                                telemetry, a pow window also sends
+                                `proofs_done` after each proof
 POST /api/pow                   submit SHA256(ascending 32B proof keys)
 POST /api/win                   report a real target hit (with its private key)
 POST /api/chunks/{id}/release   give the window back if it cannot be finished
@@ -175,10 +177,17 @@ integration were tied to that service.
   refuses to start rather than loop on windows it can never prove.
 * **Global termination / solved broadcasts** are honoured from `claim`,
   `heartbeat`, `pow`, `win` and `/api/status`; the client stops cleanly.
-* **Heartbeats:** non-pow chunks send only `worker_id` (the core does not expose
-  a reliable live position). A pow chunk sends `proofs_done` on the periodic
-  heartbeat and immediately on each new proof; the hub freezes the window, so
-  there is nothing to park.
+* **Heartbeats:** non-pow chunks send only `worker_id` plus telemetry (the core
+  does not expose a reliable live position). A pow chunk sends `proofs_done` on
+  the periodic heartbeat and immediately on each new proof; the hub freezes the
+  window, so there is nothing to park.
+* **Telemetry:** every heartbeat carries `keys` (keys scanned by this process:
+  finished windows plus the live window's progress) and `rate` (the same
+  smoothed keys/s the terminal prints). `PoolClient::setProgressProvider()`
+  wires it; `main.cpp` reads `VanitySearch::getScannedKeys()/getScanRate()` and
+  folds a finished window's count into the cumulative total. This is what the
+  hub's worker card shows — without it the hub can only average credited
+  windows, which reads lower than the GPU's actual scanning rate.
 * **Ctrl+C / SIGINT** stops the GPU scan, stops the heartbeat and then
   `POST`s `release` for the chunk in flight, so the hub gets the window back
   immediately (and cancels its pow task) instead of waiting for the lease TTL.

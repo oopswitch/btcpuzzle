@@ -649,6 +649,11 @@ bool PoolClient::heartbeatNow(std::string& error) {
 	return heartbeatOnce(error, currentChunkHasTask_.load());
 }
 
+void PoolClient::setProgressProvider(std::function<PoolProgress()> provider) {
+	std::lock_guard<std::mutex> lock(providerMutex_);
+	progressProvider_ = provider;
+}
+
 bool PoolClient::heartbeatOnce(std::string& error, bool withProofs) {
 	long long chunkId = heartbeatChunkId_.load();
 	if (chunkId <= 0) return true;
@@ -659,6 +664,21 @@ bool PoolClient::heartbeatOnce(std::string& error, bool withProofs) {
 		// UI-only progress: hub caches this per chunk and exposes it as
 		// status chunks[].pow.done.  It is not verified and grants no credit.
 		body << ",\"proofs_done\":" << (long long)proofKeyCount();
+	}
+	// Transient telemetry (lanhub §6): process-cumulative keys and the current
+	// scan rate, i.e. the same keys/s the terminal prints.  Only sent when the
+	// embedder wired a provider (the protocol test and older embedders do not).
+	std::function<PoolProgress()> provider;
+	{
+		std::lock_guard<std::mutex> lock(providerMutex_);
+		provider = progressProvider_;
+	}
+	if (provider) {
+		PoolProgress progress = provider();
+		if (!(progress.rate >= 0.0)) progress.rate = 0.0; // also catches NaN
+		char rateText[32];
+		std::snprintf(rateText, sizeof(rateText), "%.1f", progress.rate);
+		body << ",\"keys\":" << progress.keys << ",\"rate\":" << rateText;
 	}
 	body << "}";
 
